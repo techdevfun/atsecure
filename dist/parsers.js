@@ -1,0 +1,590 @@
+// Parsers for the definition files atsecure reads. Every parser is
+// total: malformed input produces parse errors in the result instead of
+// being silently skipped, because a file this tool cannot read is a
+// file whose environment inheritance it cannot judge. The same rule
+// applies in core.ts to files that exist but cannot be read at all:
+// they become REVIEW findings, never a silent skip.
+function unquote(value) {
+    const trimmed = value.trim();
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)) {
+        return trimmed.slice(1, -1);
+    }
+    return trimmed;
+}
+// Join backslash line continuations into logical lines, keeping the
+// 1-based number of the first physical line. sudoers, systemd units
+// and systemd environment files all use this convention; a value split
+// across lines must not lose its second half.
+export function logicalLines(text) {
+    const physical = text.split(/\r?\n/);
+    const out = [];
+    let current;
+    let startLine = 1;
+    physical.forEach((raw, index) => {
+        if (current === undefined) {
+            current = raw;
+            startLine = index + 1;
+        }
+        else {
+            current += raw;
+        }
+        if (/\\$/.test(current) && index < physical.length - 1) {
+            current = current.slice(0, -1);
+            return;
+        }
+        out.push({ text: current, line: startLine });
+        current = undefined;
+    });
+    if (current !== undefined)
+        out.push({ text: current, line: startLine });
+    return out;
+}
+export function parseOsRelease(text) {
+    const out = { issues: [] };
+    const lines = text.split(/\r?\n/);
+    lines.forEach((raw, index) => {
+        const line = raw.trim();
+        if (!line || line.startsWith("#"))
+            return;
+        const eq = line.indexOf("=");
+        if (eq <= 0) {
+            out.issues.push({ line: index + 1, message: "os-release line without KEY=value" });
+            return;
+        }
+        const key = line.slice(0, eq).trim();
+        const value = unquote(line.slice(eq + 1));
+        if (key === "ID")
+            out.id = value;
+        else if (key === "VERSION_ID")
+            out.versionId = value;
+        else if (key === "PRETTY_NAME")
+            out.prettyName = value;
+        else if (key === "NAME")
+            out.name = value;
+    });
+    return out;
+}
+export function parseDpkgStatus(text) {
+    const packages = new Map();
+    const notInstalled = [];
+    const issues = [];
+    const stanzas = text.split(/\n\s*\n/);
+    stanzas.forEach((stanza, stanzaIndex) => {
+        const trimmed = stanza.trim();
+        if (!trimmed)
+            return;
+        let pkg;
+        let version;
+        let status;
+        for (const rawLine of trimmed.split(/\r?\n/)) {
+            if (/^\s/.test(rawLine))
+                continue; // continuation line
+            if (rawLine.trim().startsWith("#"))
+                continue; // fixture/provenance comment
+            const colon = rawLine.indexOf(":");
+            if (colon <= 0) {
+                issues.push({
+                    line: stanzaIndex + 1,
+                    message: `dpkg stanza ${stanzaIndex + 1} has a line without a field name`,
+                });
+                continue;
+            }
+            const field = rawLine.slice(0, colon).trim();
+            const value = rawLine.slice(colon + 1).trim();
+            if (field === "Package")
+                pkg = value;
+            else if (field === "Version")
+                version = value;
+            else if (field === "Status")
+                status = value;
+        }
+        if (!pkg) {
+            if (version || status) {
+                issues.push({
+                    line: stanzaIndex + 1,
+                    message: `dpkg stanza ${stanzaIndex + 1} is missing Package`,
+                });
+            }
+            return;
+        }
+        // Multi-arch stanzas may carry an :arch suffix on the name.
+        const baseName = pkg.split(":")[0];
+        if (status !== undefined) {
+            const parts = status.split(/\s+/);
+            const installed = parts.length === 3 && parts[1] === "ok" && parts[2] === "installed";
+            if (!installed) {
+                notInstalled.push({ name: baseName, version, status });
+                return;
+            }
+            if (version)
+                packages.set(baseName, version);
+            else {
+                issues.push({
+                    line: stanzaIndex + 1,
+                    message: `dpkg stanza for ${baseName} is installed but has no Version`,
+                });
+            }
+            return;
+        }
+        // No Status field: real dpkg status files always carry one, so a
+        // record without it is ambiguous. The version is still recorded
+        // (fixture-style trees), but the ambiguity is a parse issue and
+        // therefore a REVIEW finding, never silent.
+        issues.push({
+            line: stanzaIndex + 1,
+            message: `dpkg stanza for ${baseName} has no Status field; installed state is ambiguous`,
+        });
+        if (version) {
+            if (!packages.has(baseName))
+                packages.set(baseName, version);
+        }
+        else {
+            issues.push({
+                line: stanzaIndex + 1,
+                message: `dpkg stanza for ${baseName} is missing Version`,
+            });
+        }
+    });
+    return { packages, notInstalled, issues };
+}
+// Extract the upstream glibc version from a distribution package
+// version such as "2.36-9+deb12u7", "2.39-0ubuntu8.3" or "2.40-1".
+export function glibcVersionFromPackageVersion(packageVersion) {
+    const match = packageVersion.match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+    if (!match)
+        return undefined;
+    return match[3] ? `${match[1]}.${match[2]}.${match[3]}` : `${match[1]}.${match[2]}`;
+}
+// Extract a version from a libc file name such as "libc-2.36.so" or
+// "libc.so.6" (the latter carries no version and returns undefined).
+export function glibcVersionFromLibcName(fileName) {
+    const match = fileName.match(/^libc-(\d+)\.(\d+)(?:\.(\d+))?\.so$/);
+    if (!match)
+        return undefined;
+    return match[3] ? `${match[1]}.${match[2]}.${match[3]}` : `${match[1]}.${match[2]}`;
+}
+export function compareVersions(a, b) {
+    const pa = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const pb = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+        const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+        if (diff !== 0)
+            return diff < 0 ? -1 : 1;
+    }
+    return 0;
+}
+// Affected range for CVE-2026-136270 per GLIBC-SA-2026-0033:
+// glibc 2.2 through 2.44 inclusive. Fix upstream in 2.45.
+export function inAffectedRange(version) {
+    return compareVersions(version, "2.2") >= 0 && compareVersions(version, "2.45") < 0;
+}
+export const PATCH_EVIDENCE_TERMS = ["CVE-2026-136270", "GLIBC-SA-2026-0033"];
+const NEGATION_PATTERNS = [
+    /\bnot\s+(yet\s+)?(fixed|patched|addressed|resolved|applied)\b/i,
+    /\bno\s+fix\b/i,
+    /\bunfixed\b/i,
+    /\bunpatched\b/i,
+    /\brevert(ed|s|ing)?\b/i,
+    /\bstill\s+vulnerable\b/i,
+    /\bremains?\s+vulnerable\b/i,
+    /\bdoes\s+not\s+fix\b/i,
+    /\bdid\s+not\s+fix\b/i,
+    /\bwithout\s+(a\s+)?fix\b/i,
+    /\bfix\s+(is\s+)?pending\b/i,
+    /\bpending\s+fix\b/i,
+    /\bwill\s+be\s+fixed\b/i,
+    /\bto\s+be\s+fixed\b/i,
+    /\bfix\s+in\s+progress\b/i,
+];
+function lineIsNegated(line) {
+    return NEGATION_PATTERNS.some((pattern) => pattern.test(line));
+}
+export function searchChangelog(text) {
+    const matchedTerms = [];
+    const matchedLines = [];
+    const negatedTerms = [];
+    const negatedLines = [];
+    const lines = text.split(/\r?\n/);
+    lines.forEach((line, index) => {
+        for (const term of PATCH_EVIDENCE_TERMS) {
+            if (!line.includes(term))
+                continue;
+            // The mention line and its continuation line carry the context:
+            // "* CVE-2026-136270: not fixed in this release" and a wrapped
+            // "reverted" on the next line both negate the mention.
+            const context = `${line}\n${lines[index + 1] ?? ""}`;
+            if (lineIsNegated(context)) {
+                if (!negatedTerms.includes(term))
+                    negatedTerms.push(term);
+                negatedLines.push(index + 1);
+            }
+            else {
+                if (!matchedTerms.includes(term))
+                    matchedTerms.push(term);
+                matchedLines.push(index + 1);
+            }
+        }
+    });
+    return {
+        found: matchedTerms.length > 0,
+        matchedTerms,
+        matchedLines,
+        negatedTerms,
+        negatedLines,
+    };
+}
+function splitVarList(value) {
+    return unquote(value)
+        .split(/[\s,]+/)
+        .map((item) => item.trim())
+        .filter((item) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(item));
+}
+function applyListOp(list, op, vars) {
+    if (op === "-") {
+        for (const v of vars) {
+            const at = list.indexOf(v);
+            if (at >= 0)
+                list.splice(at, 1);
+        }
+    }
+    else if (op === "+") {
+        for (const v of vars)
+            if (!list.includes(v))
+                list.push(v);
+    }
+    else {
+        list.length = 0;
+        list.push(...vars);
+    }
+}
+// A Defaults parameter list starts at the first environment parameter
+// keyword. Everything before it on a scoped Defaults line is the
+// scope (user, host, command or runas list), which may itself
+// contain commas and spaces: Defaults!/usr/bin/su, /bin/mount ...
+const PARAM_START = /(^|\s)(!?(?:env_reset|setenv)\b|env_(?:keep|delete|check)\s*(?:\+|-)?=)/;
+export function parseSudoers(text) {
+    const out = {
+        envKeep: [],
+        envDelete: [],
+        envCheck: [],
+        effectiveEnvKeep: [],
+        envReset: null,
+        setenvTags: [],
+        setenvDefault: false,
+        includes: [],
+        envOps: [],
+        issues: [],
+    };
+    const lists = {
+        env_keep: out.envKeep,
+        env_delete: out.envDelete,
+        env_check: out.envCheck,
+    };
+    const kinds = {
+        env_keep: "keep",
+        env_delete: "delete",
+        env_check: "check",
+    };
+    for (const { text: raw, line: lineNo } of logicalLines(text)) {
+        const trimmed = raw.trim();
+        if (!trimmed)
+            continue;
+        // Include directives start with # or @ and must be read before
+        // comment stripping. The included file is part of the surface;
+        // core.ts follows it inside the root or reports it unreadable.
+        const includeMatch = trimmed.match(/^[#@](includedir|include)\s+(\S+)/);
+        if (includeMatch) {
+            out.includes.push({
+                path: includeMatch[2],
+                directory: includeMatch[1] === "includedir",
+            });
+            continue;
+        }
+        const line = raw.replace(/#.*$/, "").trim();
+        if (!line)
+            continue;
+        if (!/^Defaults\b/.test(line)) {
+            // User spec: a SETENV tag lets the caller set environment
+            // variables for the privileged command. NOSETENV does not match
+            // because the tag must start at a word boundary.
+            if (/(^|[\s,])SETENV\s*:/.test(line)) {
+                out.setenvTags.push(line.slice(0, 120));
+            }
+            else if (/\benv_(keep|delete|check|reset)\b/.test(line)) {
+                out.issues.push({
+                    line: lineNo,
+                    message: `sudoers line mentions an environment option outside Defaults: ${line.slice(0, 60)}`,
+                });
+            }
+            continue;
+        }
+        // Scoped Defaults: Defaults:user, Defaults@host,
+        // Defaults!/path/to/command, Defaults>runas. The scope does not
+        // change the audit: a scoped env_keep still carries the variable
+        // across the boundary for that user/host/command/runas.
+        const afterDefaults = line.replace(/^Defaults\b/, "");
+        let rest;
+        // The scope marker is attached directly to Defaults
+        // (Defaults:root, Defaults!/usr/bin/su). A separated marker is a
+        // parameter flag instead: Defaults !env_reset.
+        const scoped = afterDefaults.match(/^[:@!>]\s*(.*)$/);
+        if (scoped) {
+            const remainder = scoped[1];
+            const paramAt = remainder.search(PARAM_START);
+            rest = paramAt >= 0 ? remainder.slice(paramAt).trim() : "";
+            if (!rest && /\benv_(keep|delete|check|reset)\b/.test(remainder)) {
+                out.issues.push({
+                    line: lineNo,
+                    message: `unparseable scoped sudoers Defaults entry: ${line.slice(0, 60)}`,
+                });
+                continue;
+            }
+        }
+        else {
+            rest = afterDefaults.trim();
+        }
+        if (!rest)
+            continue;
+        const accountedBefore = out.envOps.length + out.issues.length + (out.envReset === null ? 0 : 1) +
+            (out.setenvDefault ? 1 : 0);
+        // Split on commas that are not inside quotes.
+        const parts = [];
+        let current = "";
+        let inQuote = false;
+        for (const ch of rest) {
+            if (ch === '"')
+                inQuote = !inQuote;
+            if (ch === "," && !inQuote) {
+                parts.push(current);
+                current = "";
+            }
+            else {
+                current += ch;
+            }
+        }
+        if (current.trim())
+            parts.push(current);
+        for (const partRaw of parts) {
+            const part = partRaw.trim();
+            if (!part)
+                continue;
+            if (part === "env_reset") {
+                out.envReset = true;
+                continue;
+            }
+            if (part === "!env_reset") {
+                out.envReset = false;
+                continue;
+            }
+            if (part === "setenv") {
+                out.setenvDefault = true;
+                continue;
+            }
+            if (part === "!setenv")
+                continue;
+            const match = part.match(/^(env_keep|env_delete|env_check)\s*(\+|-)?=\s*(.+)$/);
+            if (match) {
+                const name = match[1];
+                const op = match[2] ?? "=";
+                const vars = splitVarList(match[3]);
+                applyListOp(lists[name], op, vars);
+                out.envOps.push({ kind: kinds[name], op, vars });
+                continue;
+            }
+            if (/^env_(keep|delete|check|reset)\b/.test(part)) {
+                out.issues.push({
+                    line: lineNo,
+                    message: `unparseable sudoers Defaults entry: ${part.slice(0, 60)}`,
+                });
+            }
+        }
+        // No silent skip: a Defaults line that mentions an environment
+        // option but produced no operation, flag or issue is itself an
+        // issue, because its inheritance cannot be judged.
+        const accountedAfter = out.envOps.length + out.issues.length + (out.envReset === null ? 0 : 1) +
+            (out.setenvDefault ? 1 : 0);
+        if (/\benv_(keep|delete|check|reset)\b/.test(rest) && accountedAfter === accountedBefore) {
+            out.issues.push({
+                line: lineNo,
+                message: `unparseable sudoers Defaults entry: ${line.slice(0, 60)}`,
+            });
+        }
+    }
+    // Effective env_keep: the final env_keep list minus the final
+    // env_delete list. sudo checks env_delete after env_keep, so a
+    // variable on both lists is deleted, not inherited.
+    out.effectiveEnvKeep = out.envKeep.filter((name) => !out.envDelete.includes(name));
+    return out;
+}
+export function parseSystemdUnit(text) {
+    const out = {
+        environmentNames: [],
+        environmentReset: false,
+        environmentFiles: [],
+        environmentFilesReset: false,
+        passEnvironmentNames: [],
+        passEnvironmentReset: false,
+        issues: [],
+    };
+    let section = "";
+    for (const { text: raw, line: lineNo } of logicalLines(text)) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#") || line.startsWith(";"))
+            continue;
+        const sectionMatch = line.match(/^\[([^\]]+)\]$/);
+        if (sectionMatch) {
+            section = sectionMatch[1];
+            continue;
+        }
+        const eq = line.indexOf("=");
+        if (eq <= 0) {
+            out.issues.push({ line: lineNo, message: "systemd unit line without key=value" });
+            continue;
+        }
+        if (section !== "Service")
+            continue;
+        const key = line.slice(0, eq).trim();
+        const value = line.slice(eq + 1).trim();
+        if (key === "User") {
+            out.user = value;
+        }
+        else if (key === "DynamicUser") {
+            out.dynamicUser = ["yes", "true", "on", "1"].includes(value.toLowerCase());
+        }
+        else if (key === "Environment") {
+            if (value === "") {
+                out.environmentNames = [];
+                out.environmentReset = true;
+                continue;
+            }
+            // Environment= may carry several NAME=value pairs, possibly
+            // quoted. Only names are recorded, never values.
+            const tokens = value.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+            for (const token of tokens) {
+                const clean = unquote(token);
+                const nameMatch = clean.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+                if (nameMatch) {
+                    if (!out.environmentNames.includes(nameMatch[1])) {
+                        out.environmentNames.push(nameMatch[1]);
+                    }
+                }
+                else if (clean) {
+                    out.issues.push({
+                        line: lineNo,
+                        message: "systemd Environment entry without NAME=value shape",
+                    });
+                }
+            }
+        }
+        else if (key === "EnvironmentFile") {
+            if (value === "") {
+                out.environmentFiles = [];
+                out.environmentFilesReset = true;
+                continue;
+            }
+            const optional = value.startsWith("-");
+            const filePath = unquote(optional ? value.slice(1).trim() : value);
+            out.environmentFiles.push({ path: filePath, optional });
+        }
+        else if (key === "PassEnvironment") {
+            if (value === "") {
+                out.passEnvironmentNames = [];
+                out.passEnvironmentReset = true;
+                continue;
+            }
+            for (const token of value.split(/\s+/)) {
+                const name = token.split("=")[0];
+                if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+                    if (!out.passEnvironmentNames.includes(name)) {
+                        out.passEnvironmentNames.push(name);
+                    }
+                }
+                else if (token) {
+                    out.issues.push({
+                        line: lineNo,
+                        message: "systemd PassEnvironment entry without a variable name",
+                    });
+                }
+            }
+        }
+        else if (key === "UnsetEnvironment") {
+            // Recorded nowhere on purpose: unsetting is conservative to
+            // ignore (a variable set and later unset still verdicts
+            // REVIEW), never a silent CLEAR.
+            continue;
+        }
+    }
+    return out;
+}
+// EnvironmentFile format: NAME=value lines, # comments, optional
+// quotes around values, backslash continuation. Only names are
+// recorded, never values.
+export function parseEnvironmentFile(text) {
+    const out = { names: [], issues: [] };
+    for (const { text: raw, line: lineNo } of logicalLines(text)) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#") || line.startsWith(";"))
+            continue;
+        const withoutExport = line.replace(/^export\s+/, "");
+        const match = withoutExport.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+        if (match) {
+            if (!out.names.includes(match[1]))
+                out.names.push(match[1]);
+        }
+        else {
+            out.issues.push({
+                line: lineNo,
+                message: "environment file line without NAME=value shape",
+            });
+        }
+    }
+    return out;
+}
+// --- cron and PAM environment ----------------------------------------
+export function parseCronEnv(text) {
+    const out = { names: [], issues: [] };
+    const lines = text.split(/\r?\n/);
+    lines.forEach((raw, index) => {
+        const line = raw.trim();
+        if (!line || line.startsWith("#"))
+            return;
+        const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+        if (match) {
+            if (!out.names.includes(match[1]))
+                out.names.push(match[1]);
+            return;
+        }
+        // A line that looks like a broken assignment is a finding, not a
+        // silent skip. Schedule lines start with a digit, *, @ or a name
+        // followed by whitespace, and are not assignments.
+        if (/^[A-Z][A-Z0-9_]*\s+\S/.test(line) && !/^\S+\s+(\S+\s+){4,}/.test(line)) {
+            out.issues.push({
+                line: index + 1,
+                message: "cron line looks like a malformed environment assignment",
+            });
+        }
+    });
+    return out;
+}
+export function parsePamEnv(text) {
+    const out = { names: [], issues: [] };
+    const lines = text.split(/\r?\n/);
+    lines.forEach((raw, index) => {
+        const line = raw.trim();
+        if (!line || line.startsWith("#"))
+            return;
+        // pam_env.conf shape: NAME DEFAULT=value OVERRIDE=value
+        // /etc/environment shape: NAME=value
+        const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\b/);
+        if (match && (line.includes("=") || /\b(DEFAULT|OVERRIDE)\b/.test(line))) {
+            if (!out.names.includes(match[1]))
+                out.names.push(match[1]);
+        }
+        else {
+            out.issues.push({ line: index + 1, message: "unparseable PAM environment line" });
+        }
+    });
+    return out;
+}

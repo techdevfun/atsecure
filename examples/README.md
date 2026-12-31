@@ -11,4 +11,6 @@ directories.
   OUTPUT_CHARSET and LD_PRELOAD. The check returns REVIEW (exit 1)
   naming both variables.
 - `policy.example.json` - an allowlist entry with owner, rationale and
-  expiry. Expired entries stop suppressing and become REVIEW findings.
+  expiry. Expired or incomplete entries suppress nothing and become
+  REVIEW findings. Policy can suppress REVIEW findings only; it can
+  never suppress a critical EXPOSED finding.

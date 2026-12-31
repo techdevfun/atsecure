@@ -6,6 +6,12 @@
 // OUTPUT_CHARSET or any other dangerous variable, never executes
 // scanned code, and works fully offline. Environment values are never
 // recorded, only variable names.
+//
+// Evidence discipline: a configuration file that exists but cannot be
+// read, a directory the walk cannot enter, an empty or unreadable
+// changelog, and a changelog mention that says the fix is not in are
+// all REVIEW findings. Nothing this tool cannot judge is ever a
+// silent CLEAR, and EXPOSED is claimed only on complete evidence.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -17,12 +23,15 @@ import {
   inAffectedRange,
   parseCronEnv,
   parseDpkgStatus,
+  parseEnvironmentFile,
   parseOsRelease,
   parsePamEnv,
   parseSudoers,
   parseSystemdUnit,
   searchChangelog,
   type ParseIssue,
+  type SudoersDefaults,
+  type SystemdUnit,
 } from "./parsers.js";
 import { lookupVariable, REGISTRY_VERSION } from "./registry.js";
 
@@ -57,12 +66,20 @@ export interface EnvSurfaceItem {
   path: string;
   detail: string;
   variables: string[];
+  envResetOff?: boolean;
+  setenv?: boolean;
 }
 
 export interface SearchedLocation {
   path: string;
-  status: "searched" | "absent" | "unreadable";
+  status: "searched" | "absent" | "unreadable" | "empty";
   matchedTerms: string[];
+  negatedTerms: string[];
+}
+
+export interface UnreadablePath {
+  path: string;
+  what: string;
 }
 
 export interface Inventory {
@@ -72,32 +89,35 @@ export interface Inventory {
     kind: "glibc" | "musl" | "unknown";
     version?: string;
     evidence: string[];
+    // True when the only musl evidence is an empty or dangling
+    // loader file name: a name alone does not prove musl.
+    weakEvidence?: boolean;
   };
   patchEvidence: {
     found: boolean;
+    negated: boolean;
     searched: SearchedLocation[];
   };
   locale: { present: boolean; evidence: string[] };
   setuidBinaries: SetuidBinary[];
-  walk: { entriesVisited: number; truncated: boolean; skippedDirs: string[] };
+  walk: {
+    entriesVisited: number;
+    truncated: boolean;
+    skippedDirs: string[];
+    unreadablePaths: string[];
+  };
   envSurface: EnvSurfaceItem[];
   parseIssues: Array<{ path: string; issues: ParseIssue[] }>;
+  unreadable: UnreadablePath[];
 }
 
 const SKIP_TOP_DIRS = new Set(["proc", "sys", "dev"]);
 const DEFAULT_MAX_ENTRIES = 250000;
+const MAX_UNREADABLE_WALK_PATHS = 500;
 
 function rel(root: string, abs: string): string {
   const r = path.relative(root, abs);
   return r === "" ? "." : r.split(path.sep).join("/");
-}
-
-function readText(abs: string): string | undefined {
-  try {
-    return fs.readFileSync(abs, "utf8");
-  } catch {
-    return undefined;
-  }
 }
 
 function exists(abs: string): boolean {
@@ -109,10 +129,113 @@ function exists(abs: string): boolean {
   }
 }
 
-function listDirNames(abs: string): string[] {
+function recordUnreadable(inv: Inventory, candidate: string, what: string): void {
+  if (!inv.unreadable.some((u) => u.path === candidate && u.what === what)) {
+    inv.unreadable.push({ path: candidate, what });
+  }
+}
+
+// Resolve a path inside the root, following symlinks with rootfs
+// semantics: an absolute symlink target is interpreted inside the
+// root, never on the host. Returns the absolute path to read, the
+// string "dev-null" for a symlink to /dev/null (a masked unit or an
+// intentionally empty config), or undefined when the path is absent,
+// dangling, or escapes the root.
+function resolveInRoot(root: string, relPath: string): string | "dev-null" | undefined {
+  let queue = relPath.split("/").filter((part) => part !== "" && part !== ".");
+  const resolved: string[] = [];
+  for (let hops = 0; hops < 64; hops++) {
+    if (queue.length === 0) {
+      return resolved.length === 0 ? root : path.join(root, ...resolved);
+    }
+    const part = queue.shift() as string;
+    if (part === "..") {
+      if (resolved.length === 0) return undefined;
+      resolved.pop();
+      continue;
+    }
+    const candidate = path.join(root, ...resolved, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch {
+      return undefined;
+    }
+    if (stat.isSymbolicLink()) {
+      let target: string;
+      try {
+        target = fs.readlinkSync(candidate);
+      } catch {
+        return undefined;
+      }
+      if (target === "/dev/null" && queue.length === 0) return "dev-null";
+      if (path.isAbsolute(target)) {
+        resolved.length = 0;
+        queue = [...target.split("/").filter((p) => p !== "" && p !== "."), ...queue];
+      } else {
+        queue = [...target.split("/"), ...queue];
+      }
+      continue;
+    }
+    resolved.push(part);
+  }
+  return undefined;
+}
+
+// Read a configuration file inside the root. Absent files return
+// undefined quietly (most candidates are optional); a file that
+// exists but cannot be read or resolved is recorded as unreadable
+// and becomes a REVIEW finding in check(), never a silent skip.
+function readConfigBytes(
+  root: string,
+  inv: Inventory,
+  candidate: string,
+  what: string,
+  record = true,
+): Buffer | undefined {
+  if (!exists(path.join(root, candidate))) return undefined;
+  const resolved = resolveInRoot(root, candidate);
+  if (resolved === "dev-null") return Buffer.alloc(0);
+  if (resolved === undefined) {
+    if (record) recordUnreadable(inv, candidate, what);
+    return undefined;
+  }
   try {
-    return fs.readdirSync(abs).sort();
+    return fs.readFileSync(resolved);
   } catch {
+    if (record) recordUnreadable(inv, candidate, what);
+    return undefined;
+  }
+}
+
+function readConfigText(
+  root: string,
+  inv: Inventory,
+  candidate: string,
+  what: string,
+): string | undefined {
+  const bytes = readConfigBytes(root, inv, candidate, what);
+  return bytes === undefined ? undefined : bytes.toString("utf8");
+}
+
+// List a directory inside the root with the same discipline: absent
+// is quiet, present but unlistable is recorded unreadable.
+function listDirInRoot(
+  root: string,
+  inv: Inventory,
+  candidate: string,
+  what: string,
+): string[] {
+  if (!exists(path.join(root, candidate))) return [];
+  const resolved = resolveInRoot(root, candidate);
+  if (resolved === undefined || resolved === "dev-null") {
+    recordUnreadable(inv, candidate, what);
+    return [];
+  }
+  try {
+    return fs.readdirSync(resolved).sort();
+  } catch {
+    recordUnreadable(inv, candidate, what);
     return [];
   }
 }
@@ -121,8 +244,7 @@ function listDirNames(abs: string): string[] {
 
 function inventoryOs(root: string, inv: Inventory): void {
   for (const candidate of ["etc/os-release", "usr/lib/os-release"]) {
-    const abs = path.join(root, candidate);
-    const text = readText(abs);
+    const text = readConfigText(root, inv, candidate, "os-release file");
     if (text === undefined) continue;
     const parsed = parseOsRelease(text);
     inv.os = {
@@ -152,14 +274,25 @@ const LIB_DIRS = [
 function inventoryLibc(root: string, inv: Inventory): void {
   const evidence: string[] = [];
   let glibcVersion: string | undefined;
-  let musl = false;
+  let muslPackage = false;
+  let muslFile = false;
+  let muslNameOnly = false;
 
-  // dpkg package evidence.
-  const dpkgText = readText(path.join(root, "var/lib/dpkg/status"));
+  // dpkg package evidence. Only installed packages count; a stanza
+  // left by a removed package is named as ignored, not used.
+  const dpkgText = readConfigText(root, inv, "var/lib/dpkg/status", "dpkg status file");
   if (dpkgText !== undefined) {
     const parsed = parseDpkgStatus(dpkgText);
     if (parsed.issues.length > 0) {
       inv.parseIssues.push({ path: "var/lib/dpkg/status", issues: parsed.issues });
+    }
+    for (const removed of parsed.notInstalled) {
+      if (removed.name === "libc6" || removed.name === "musl") {
+        evidence.push(
+          `dpkg package ${removed.name} version ${removed.version ?? "unknown"} is not installed ` +
+            `(Status: ${removed.status}); ignored as libc evidence`,
+        );
+      }
     }
     const libc6 = parsed.packages.get("libc6");
     if (libc6) {
@@ -168,26 +301,45 @@ function inventoryLibc(root: string, inv: Inventory): void {
       if (version) glibcVersion = version;
     }
     if (parsed.packages.has("musl")) {
-      musl = true;
+      muslPackage = true;
       evidence.push(`dpkg package musl version ${parsed.packages.get("musl")}`);
     }
   }
 
   // apk package evidence (Alpine and friends).
-  const apkText = readText(path.join(root, "lib/apk/db/installed"));
-  if (apkText !== undefined && /^P:musl$/m.test(apkText)) {
-    musl = true;
-    evidence.push("apk package musl present (lib/apk/db/installed)");
+  const apkText = readConfigText(root, inv, "lib/apk/db/installed", "apk package database");
+  if (apkText !== undefined) {
+    const blocks = apkText.split(/\n\s*\n/);
+    if (blocks.some((block) => /^P:musl$/m.test(block))) {
+      muslPackage = true;
+      evidence.push("apk package musl present (lib/apk/db/installed)");
+    }
   }
 
-  // Library file evidence: libc.so.6 symlink target, libc-X.Y.so names,
-  // musl loader names. Symlinks are read, never followed into execution.
+  // Library file evidence: libc.so.6 symlink target, libc-X.Y.so
+  // names, musl loader names. A musl loader name backed by an empty
+  // or dangling file is name-only evidence and does not prove musl.
   for (const dir of LIB_DIRS) {
-    const absDir = path.join(root, dir);
-    for (const name of listDirNames(absDir)) {
+    for (const name of listDirInRoot(root, inv, dir, "library directory")) {
       if (name.startsWith("libc.musl") || name.startsWith("ld-musl")) {
-        musl = true;
-        evidence.push(`musl library ${dir}/${name}`);
+        const resolved = resolveInRoot(root, `${dir}/${name}`);
+        let size = 0;
+        if (resolved !== undefined && resolved !== "dev-null") {
+          try {
+            size = fs.statSync(resolved).size;
+          } catch {
+            size = 0;
+          }
+        }
+        if (size > 0) {
+          muslFile = true;
+          evidence.push(`musl library ${dir}/${name}`);
+        } else {
+          muslNameOnly = true;
+          evidence.push(
+            `musl library name ${dir}/${name} (empty or dangling file, name-only evidence)`,
+          );
+        }
       }
       const version = glibcVersionFromLibcName(name);
       if (version) {
@@ -197,7 +349,7 @@ function inventoryLibc(root: string, inv: Inventory): void {
       if (name === "libc.so.6") {
         let target = "";
         try {
-          target = fs.readlinkSync(path.join(absDir, name));
+          target = fs.readlinkSync(path.join(root, dir, name));
         } catch {
           target = "";
         }
@@ -212,10 +364,14 @@ function inventoryLibc(root: string, inv: Inventory): void {
     }
   }
 
-  if (glibcVersion || evidence.some((line) => line.includes("glibc"))) {
+  if (glibcVersion || evidence.some((line) => line.startsWith("glibc "))) {
     inv.libc = { kind: "glibc", version: glibcVersion, evidence };
-  } else if (musl) {
-    inv.libc = { kind: "musl", evidence };
+  } else if (muslPackage || muslFile || muslNameOnly) {
+    inv.libc = {
+      kind: "musl",
+      evidence,
+      weakEvidence: !(muslPackage || muslFile),
+    };
   } else {
     inv.libc = { kind: "unknown", evidence };
   }
@@ -233,30 +389,50 @@ const CHANGELOG_CANDIDATES = [
 function inventoryPatchEvidence(root: string, inv: Inventory): void {
   const searched: SearchedLocation[] = [];
   let found = false;
+  let negated = false;
   for (const candidate of CHANGELOG_CANDIDATES) {
-    const abs = path.join(root, candidate);
-    if (!exists(abs)) {
-      searched.push({ path: candidate, status: "absent", matchedTerms: [] });
+    if (!exists(path.join(root, candidate))) {
+      searched.push({ path: candidate, status: "absent", matchedTerms: [], negatedTerms: [] });
       continue;
     }
+    // Changelog unreadability has its own finding code, so the
+    // generic unreadable record is suppressed here.
+    const raw = readConfigBytes(root, inv, candidate, "package changelog", false);
     let text: string | undefined;
-    try {
-      const raw = fs.readFileSync(abs);
-      text = candidate.endsWith(".gz")
-        ? zlib.gunzipSync(raw).toString("utf8")
-        : raw.toString("utf8");
-    } catch {
-      text = undefined;
+    if (raw !== undefined) {
+      const gzipped =
+        candidate.endsWith(".gz") || (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b);
+      try {
+        text = gzipped ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+      } catch {
+        text = undefined;
+      }
     }
     if (text === undefined) {
-      searched.push({ path: candidate, status: "unreadable", matchedTerms: [] });
+      searched.push({
+        path: candidate,
+        status: "unreadable",
+        matchedTerms: [],
+        negatedTerms: [],
+      });
+      continue;
+    }
+    if (text.trim() === "") {
+      // An empty changelog proves nothing in either direction.
+      searched.push({ path: candidate, status: "empty", matchedTerms: [], negatedTerms: [] });
       continue;
     }
     const result = searchChangelog(text);
-    searched.push({ path: candidate, status: "searched", matchedTerms: result.matchedTerms });
+    searched.push({
+      path: candidate,
+      status: "searched",
+      matchedTerms: result.matchedTerms,
+      negatedTerms: result.negatedTerms,
+    });
     if (result.found) found = true;
+    if (result.negatedTerms.length > 0) negated = true;
   }
-  inv.patchEvidence = { found, searched };
+  inv.patchEvidence = { found, negated, searched };
 }
 
 function inventoryLocale(root: string, inv: Inventory): void {
@@ -264,13 +440,13 @@ function inventoryLocale(root: string, inv: Inventory): void {
   if (exists(path.join(root, "usr/lib/locale/locale-archive"))) {
     evidence.push("locale archive present (usr/lib/locale/locale-archive)");
   }
-  const localeDirs = listDirNames(path.join(root, "usr/lib/locale")).filter(
+  const localeDirs = listDirInRoot(root, inv, "usr/lib/locale", "locale directory").filter(
     (name) => name !== "locale-archive",
   );
   if (localeDirs.length > 0) {
     evidence.push(`${localeDirs.length} locale directories under usr/lib/locale`);
   }
-  const shareLocale = listDirNames(path.join(root, "usr/share/locale"));
+  const shareLocale = listDirInRoot(root, inv, "usr/share/locale", "locale directory");
   if (shareLocale.length > 0) {
     evidence.push(`${shareLocale.length} translation directories under usr/share/locale`);
   }
@@ -285,6 +461,7 @@ function inventorySetuid(
 ): void {
   const binaries: SetuidBinary[] = [];
   const skipped: string[] = [];
+  const unreadablePaths: string[] = [];
   let visited = 0;
   let truncated = false;
   const stack: string[] = [root];
@@ -294,6 +471,11 @@ function inventorySetuid(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      // A directory the walk cannot enter may hide setuid binaries;
+      // that is a finding, not a silent skip.
+      if (unreadablePaths.length < MAX_UNREADABLE_WALK_PATHS) {
+        unreadablePaths.push(rel(root, dir));
+      }
       continue;
     }
     for (const entry of entries) {
@@ -320,6 +502,9 @@ function inventorySetuid(
       try {
         stat = fs.lstatSync(abs);
       } catch {
+        if (unreadablePaths.length < MAX_UNREADABLE_WALK_PATHS) {
+          unreadablePaths.push(relPath);
+        }
         continue;
       }
       const mode = stat.mode;
@@ -348,99 +533,413 @@ function inventorySetuid(
     }
   }
   binaries.sort((a, b) => a.path.localeCompare(b.path));
+  unreadablePaths.sort();
   inv.setuidBinaries = binaries;
-  inv.walk = { entriesVisited: visited, truncated, skippedDirs: skipped };
+  inv.walk = { entriesVisited: visited, truncated, skippedDirs: skipped, unreadablePaths };
 }
 
-function inventoryEnvSurface(root: string, inv: Inventory): void {
-  // sudoers
-  const sudoersFiles = ["etc/sudoers", ...listDirNames(path.join(root, "etc/sudoers.d")).map(
-    (name) => `etc/sudoers.d/${name}`,
-  )];
-  for (const candidate of sudoersFiles) {
-    const text = readText(path.join(root, candidate));
+// --- environment inheritance surface ----------------------------------
+
+function inventorySudoers(root: string, inv: Inventory): void {
+  interface QueueItem {
+    candidate: string;
+    required: boolean;
+  }
+  const queue: QueueItem[] = [{ candidate: "etc/sudoers", required: false }];
+  for (const name of listDirInRoot(root, inv, "etc/sudoers.d", "sudoers.d directory")) {
+    queue.push({ candidate: `etc/sudoers.d/${name}`, required: true });
+  }
+  const visited = new Set<string>();
+  const parsedFiles: Array<{ candidate: string; parsed: SudoersDefaults }> = [];
+  while (queue.length > 0) {
+    const { candidate, required } = queue.shift() as QueueItem;
+    const normalized = path.posix.normalize(candidate);
+    if (visited.has(normalized)) continue;
+    visited.add(normalized);
+    if (!exists(path.join(root, normalized))) {
+      if (required) {
+        recordUnreadable(inv, normalized, "sudoers file (included but missing)");
+      }
+      continue;
+    }
+    const text = readConfigText(root, inv, normalized, "sudoers file");
     if (text === undefined) continue;
     const parsed = parseSudoers(text);
     if (parsed.issues.length > 0) {
-      inv.parseIssues.push({ path: candidate, issues: parsed.issues });
+      inv.parseIssues.push({ path: normalized, issues: parsed.issues });
     }
+    parsedFiles.push({ candidate: normalized, parsed });
+    // Follow include directives inside the root. An include that
+    // points outside the root or at a missing file is unreadable
+    // surface, not a silent skip.
+    for (const include of parsed.includes) {
+      const target = include.path;
+      if (/[*?[]/.test(target)) {
+        const dirPart = path.posix.dirname(target.replace(/^\//, ""));
+        const basePattern = path.posix.basename(target);
+        const regex = new RegExp(
+          "^" +
+            basePattern
+              .split("")
+              .map((ch) =>
+                ch === "*" ? ".*" : ch === "?" ? "." : ch.replace(/[.+^${}()|\\]/g, "\\$&"),
+              )
+              .join("") +
+            "$",
+        );
+        const matches = listDirInRoot(root, inv, dirPart, "sudoers include directory").filter(
+          (name) => regex.test(name),
+        );
+        if (matches.length === 0) {
+          inv.parseIssues.push({
+            path: normalized,
+            issues: [
+              {
+                line: 0,
+                message: `sudoers include pattern matches nothing in the root: ${target}`,
+              },
+            ],
+          });
+        }
+        for (const name of matches) {
+          queue.push({ candidate: `${dirPart}/${name}`, required: true });
+        }
+        continue;
+      }
+      const relTarget = target.startsWith("/")
+        ? path.posix.normalize(target.slice(1))
+        : path.posix.normalize(path.posix.join(path.posix.dirname(normalized), target));
+      if (relTarget.startsWith("../") || relTarget === "..") {
+        recordUnreadable(inv, normalized, `sudoers include outside the root: ${target}`);
+        continue;
+      }
+      if (include.directory) {
+        if (!exists(path.join(root, relTarget))) {
+          recordUnreadable(inv, relTarget, "sudoers included directory (missing)");
+          continue;
+        }
+        for (const name of listDirInRoot(root, inv, relTarget, "sudoers included directory")) {
+          queue.push({ candidate: `${relTarget}/${name}`, required: true });
+        }
+      } else {
+        queue.push({ candidate: relTarget, required: true });
+      }
+    }
+  }
+
+  // Apply the final-list model across files in read order:
+  // effective env_keep is the final keep list minus the final delete
+  // list; env_check variables are inherited when their values pass
+  // sudo's check, so dangerous ones are surface too.
+  const keepOrigin = new Map<string, string>();
+  const deleteSet = new Set<string>();
+  const checkOrigin = new Map<string, string>();
+  const applyTo = (
+    map: Map<string, string>,
+    op: "+" | "-" | "=",
+    vars: string[],
+    candidate: string,
+  ): void => {
+    if (op === "=") map.clear();
+    if (op === "-") {
+      for (const v of vars) map.delete(v);
+    } else {
+      for (const v of vars) if (!map.has(v)) map.set(v, candidate);
+    }
+  };
+  for (const { candidate, parsed } of parsedFiles) {
+    for (const op of parsed.envOps) {
+      if (op.kind === "keep") applyTo(keepOrigin, op.op, op.vars, candidate);
+      else if (op.kind === "check") applyTo(checkOrigin, op.op, op.vars, candidate);
+      else {
+        if (op.op === "=") deleteSet.clear();
+        if (op.op === "-") for (const v of op.vars) deleteSet.delete(v);
+        else for (const v of op.vars) deleteSet.add(v);
+      }
+    }
+  }
+  const effectiveKeep = new Map(
+    [...keepOrigin].filter(([name]) => !deleteSet.has(name)),
+  );
+  const effectiveCheck = new Map(
+    [...checkOrigin].filter(([name]) => !deleteSet.has(name) && !effectiveKeep.has(name)),
+  );
+
+  for (const { candidate, parsed } of parsedFiles) {
+    const keepVars = [...effectiveKeep]
+      .filter(([, origin]) => origin === candidate)
+      .map(([name]) => name);
+    const checkVars = [...effectiveCheck]
+      .filter(([, origin]) => origin === candidate)
+      .map(([name]) => name);
     const detailParts: string[] = [];
-    if (parsed.envReset !== null) detailParts.push(`env_reset ${parsed.envReset ? "on" : "off"}`);
-    if (parsed.envKeep.length > 0) detailParts.push(`env_keep: ${parsed.envKeep.join(", ")}`);
+    if (parsed.envReset !== null) {
+      detailParts.push(`env_reset ${parsed.envReset ? "on" : "off"}`);
+    }
+    if (keepVars.length > 0) detailParts.push(`env_keep: ${keepVars.join(", ")}`);
+    if (checkVars.length > 0) detailParts.push(`env_check: ${checkVars.join(", ")}`);
     if (parsed.envDelete.length > 0) {
       detailParts.push(`env_delete: ${parsed.envDelete.join(", ")}`);
     }
-    if (parsed.envCheck.length > 0) detailParts.push(`env_check: ${parsed.envCheck.join(", ")}`);
+    if (parsed.setenvTags.length > 0) {
+      detailParts.push(`SETENV tag: ${parsed.setenvTags.join(" | ")}`);
+    }
+    if (parsed.setenvDefault) detailParts.push("Defaults setenv");
     inv.envSurface.push({
       kind: "sudoers",
       path: candidate,
       detail: detailParts.join("; ") || "no environment Defaults found",
-      variables: [...parsed.envKeep],
+      variables: [...keepVars, ...checkVars],
+      envResetOff: parsed.envReset === false,
+      setenv: parsed.setenvTags.length > 0 || parsed.setenvDefault,
     });
-    // env_reset state is carried in detail; check() re-reads it from
-    // the structured marker below.
-    if (parsed.envReset === false) {
-      inv.envSurface.push({
-        kind: "sudoers",
-        path: candidate,
-        detail: "env_reset off (environment inherited by default)",
-        variables: [],
-      });
-    }
   }
+}
 
-  // systemd units for root/system services
-  for (const dir of ["etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"]) {
-    for (const name of listDirNames(path.join(root, dir))) {
-      if (!name.endsWith(".service")) continue;
-      const candidate = `${dir}/${name}`;
-      const text = readText(path.join(root, candidate));
-      if (text === undefined) continue;
-      const parsed = parseSystemdUnit(text);
-      if (parsed.issues.length > 0) {
-        inv.parseIssues.push({ path: candidate, issues: parsed.issues });
+const SYSTEMD_DIRS = [
+  "lib/systemd/system",
+  "usr/lib/systemd/system",
+  "run/systemd/system",
+  "etc/systemd/system",
+];
+
+interface UnitFile {
+  candidate: string;
+  dirIndex: number;
+  parsed: SystemdUnit;
+}
+
+function inventorySystemd(root: string, inv: Inventory): void {
+  // Collect base units and drop-ins. Drop-ins live in
+  // <unit>.service.d/*.conf next to the unit directories, plus the
+  // generic service.d/*.conf that applies to every service.
+  const bases = new Map<string, UnitFile[]>();
+  const dropIns = new Map<string, Map<string, UnitFile>>();
+  const readUnit = (candidate: string): SystemdUnit | undefined => {
+    const text = readConfigText(root, inv, candidate, "systemd unit file");
+    if (text === undefined) return undefined;
+    const parsed = parseSystemdUnit(text);
+    if (parsed.issues.length > 0) {
+      inv.parseIssues.push({ path: candidate, issues: parsed.issues });
+    }
+    return parsed;
+  };
+  SYSTEMD_DIRS.forEach((dir, dirIndex) => {
+    for (const name of listDirInRoot(root, inv, dir, "systemd unit directory")) {
+      if (name.endsWith(".service")) {
+        const candidate = `${dir}/${name}`;
+        const parsed = readUnit(candidate);
+        if (!parsed) continue;
+        const list = bases.get(name) ?? [];
+        list.push({ candidate, dirIndex, parsed });
+        bases.set(name, list);
+      } else if (name.endsWith(".service.d") || name === "service.d") {
+        const unitName = name === "service.d" ? "service.d (all services)" : name.slice(0, -2);
+        const dropDir = `${dir}/${name}`;
+        for (const confName of listDirInRoot(root, inv, dropDir, "systemd drop-in directory")) {
+          if (!confName.endsWith(".conf")) continue;
+          const candidate = `${dropDir}/${confName}`;
+          const parsed = readUnit(candidate);
+          if (!parsed) continue;
+          const byConf = dropIns.get(unitName) ?? new Map<string, UnitFile>();
+          const existing = byConf.get(confName);
+          // Same drop-in filename in a higher-precedence directory
+          // shadows the lower one; etc wins over usr/lib wins over lib.
+          if (!existing || dirIndex > existing.dirIndex) {
+            byConf.set(confName, { candidate, dirIndex, parsed });
+          }
+          dropIns.set(unitName, byConf);
+        }
       }
-      const isRootService = !parsed.user || parsed.user === "root" || parsed.user === "0";
-      if (!isRootService) continue;
-      if (parsed.environmentNames.length === 0 && parsed.environmentFiles.length === 0) {
-        continue;
+    }
+  });
+
+  const unitNames = new Set([...bases.keys(), ...dropIns.keys()]);
+  // EnvironmentFiles referenced by root units, deduplicated by path.
+  const envFileRefs = new Map<
+    string,
+    { units: Set<string>; required: boolean; fromFiles: Set<string> }
+  >();
+
+  for (const unitName of [...unitNames].sort()) {
+    const baseList = (bases.get(unitName) ?? []).sort((a, b) => a.dirIndex - b.dirIndex);
+    // Only the highest-precedence base unit is in effect.
+    const base = baseList[baseList.length - 1];
+    const unitDropIns = [...(dropIns.get(unitName)?.entries() ?? [])]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, file]) => file);
+    const filesInOrder: Array<{ file: UnitFile; dropIn: boolean }> = [
+      ...(base ? [{ file: base, dropIn: false }] : []),
+      ...unitDropIns.map((file) => ({ file, dropIn: true })),
+    ];
+    if (filesInOrder.length === 0) continue;
+
+    // Effective user: last User= in precedence order wins.
+    let effectiveUser: string | undefined;
+    let dynamicUser = false;
+    for (const { file } of filesInOrder) {
+      if (file.parsed.user !== undefined) effectiveUser = file.parsed.user;
+      if (file.parsed.dynamicUser !== undefined) dynamicUser = file.parsed.dynamicUser;
+    }
+    const isRootService =
+      effectiveUser === undefined ||
+      effectiveUser === "root" ||
+      effectiveUser === "0" ||
+      effectiveUser.includes("%");
+    if (!isRootService || (dynamicUser && effectiveUser !== "root" && effectiveUser !== "0")) {
+      continue;
+    }
+
+    // Merge environment names and files with reset semantics.
+    const varOrigin = new Map<string, string>();
+    let envFiles: Array<{ path: string; optional: boolean; fromFile: string }> = [];
+    for (const { file } of filesInOrder) {
+      if (file.parsed.environmentReset) {
+        for (const [name, origin] of [...varOrigin]) {
+          if (origin !== file.candidate) varOrigin.delete(name);
+        }
+        // Names set in the same file after the reset are in
+        // environmentNames; clear everything, then re-add below.
+        varOrigin.clear();
       }
+      for (const name of file.parsed.environmentNames) {
+        if (!varOrigin.has(name)) varOrigin.set(name, file.candidate);
+      }
+      // A PassEnvironment reset is conservative to ignore here: names
+      // passed by an earlier file still verdict REVIEW rather than
+      // risking a silent CLEAR.
+      for (const name of file.parsed.passEnvironmentNames) {
+        if (!varOrigin.has(name)) varOrigin.set(name, file.candidate);
+      }
+      if (file.parsed.environmentFilesReset) envFiles = [];
+      for (const envFile of file.parsed.environmentFiles) {
+        envFiles.push({ ...envFile, fromFile: file.candidate });
+      }
+    }
+
+    for (const { file, dropIn } of filesInOrder) {
+      const vars = [...varOrigin]
+        .filter(([, origin]) => origin === file.candidate)
+        .map(([name]) => name);
+      const fileEnvFiles = envFiles.filter((ef) => ef.fromFile === file.candidate);
+      if (vars.length === 0 && fileEnvFiles.length === 0) continue;
       inv.envSurface.push({
         kind: "systemd",
-        path: candidate,
-        detail: `User=${parsed.user ?? "(default root)"}; Environment names: ${
-          parsed.environmentNames.join(", ") || "none"
-        }${
-          parsed.environmentFiles.length > 0
-            ? `; EnvironmentFile: ${parsed.environmentFiles.join(", ")}`
-            : ""
-        }`,
-        variables: [...parsed.environmentNames],
+        path: file.candidate,
+        detail:
+          `${dropIn ? `drop-in for ${unitName}; ` : ""}` +
+          `User=${effectiveUser ?? "(default root)"}; Environment names: ${
+            vars.join(", ") || "none"
+          }` +
+          (fileEnvFiles.length > 0
+            ? `; EnvironmentFile: ${fileEnvFiles
+                .map((ef) => `${ef.optional ? "-" : ""}${ef.path}`)
+                .join(", ")}`
+            : ""),
+        variables: vars,
       });
+    }
+
+    for (const envFile of envFiles) {
+      const ref = envFileRefs.get(envFile.path) ?? {
+        units: new Set<string>(),
+        required: false,
+        fromFiles: new Set<string>(),
+      };
+      ref.units.add(unitName);
+      ref.fromFiles.add(envFile.fromFile);
+      if (!envFile.optional) ref.required = true;
+      envFileRefs.set(envFile.path, ref);
     }
   }
 
-  // cron environment assignments
+  // Read the contents of every referenced EnvironmentFile inside the
+  // root: variable names only, never values. A missing required file,
+  // an unreadable file, a relative path or a specifier path cannot be
+  // judged and is a finding, not a silent skip.
+  for (const [envPath, ref] of [...envFileRefs].sort(([a], [b]) => a.localeCompare(b))) {
+    const fromFile = [...ref.fromFiles].sort()[0] as string;
+    if (envPath.includes("%") || !envPath.startsWith("/")) {
+      inv.parseIssues.push({
+        path: fromFile,
+        issues: [
+          {
+            line: 0,
+            message:
+              `EnvironmentFile path cannot be resolved inside the root ` +
+              `(relative or specifier path): ${envPath}`,
+          },
+        ],
+      });
+      continue;
+    }
+    const candidate = path.posix.normalize(envPath.slice(1));
+    if (candidate.startsWith("../") || candidate === "..") {
+      inv.parseIssues.push({
+        path: fromFile,
+        issues: [
+          { line: 0, message: `EnvironmentFile path escapes the root: ${envPath}` },
+        ],
+      });
+      continue;
+    }
+    if (!exists(path.join(root, candidate))) {
+      if (ref.required) {
+        recordUnreadable(
+          inv,
+          candidate,
+          `systemd EnvironmentFile for ${[...ref.units].sort().join(", ")} (missing)`,
+        );
+      }
+      continue;
+    }
+    const text = readConfigText(root, inv, candidate, "systemd EnvironmentFile");
+    if (text === undefined) continue;
+    const parsed = parseEnvironmentFile(text);
+    if (parsed.issues.length > 0) {
+      inv.parseIssues.push({ path: candidate, issues: parsed.issues });
+    }
+    inv.envSurface.push({
+      kind: "systemd",
+      path: candidate,
+      detail:
+        `EnvironmentFile for ${[...ref.units].sort().join(", ")}: ` +
+        `environment names: ${parsed.names.join(", ") || "none"}`,
+      variables: [...parsed.names],
+    });
+  }
+}
+
+function inventoryCronAndPam(root: string, inv: Inventory): void {
   const cronFiles = [
     "etc/crontab",
-    ...listDirNames(path.join(root, "etc/cron.d")).map((name) => `etc/cron.d/${name}`),
-    ...listDirNames(path.join(root, "var/spool/cron/crontabs")).map(
+    ...listDirInRoot(root, inv, "etc/cron.d", "cron directory").map(
+      (name) => `etc/cron.d/${name}`,
+    ),
+    ...listDirInRoot(root, inv, "var/spool/cron/crontabs", "cron spool directory").map(
       (name) => `var/spool/cron/crontabs/${name}`,
     ),
-    ...listDirNames(path.join(root, "var/spool/cron")).map(
-      (name) => `var/spool/cron/${name}`,
-    ),
+    ...listDirInRoot(root, inv, "var/spool/cron", "cron spool directory")
+      .filter((name) => name !== "crontabs" && name !== "atjobs" && name !== "atspool")
+      .map((name) => `var/spool/cron/${name}`),
   ];
   for (const candidate of cronFiles) {
-    const abs = path.join(root, candidate);
-    let isFile = false;
-    try {
-      isFile = fs.lstatSync(abs).isFile();
-    } catch {
-      isFile = false;
+    if (!exists(path.join(root, candidate))) continue;
+    // A directory where a cron file belongs is unreadable surface:
+    // readConfigText records it instead of skipping silently.
+    const resolved = resolveInRoot(root, candidate);
+    if (resolved !== undefined && resolved !== "dev-null") {
+      try {
+        if (fs.statSync(resolved).isDirectory()) {
+          recordUnreadable(inv, candidate, "cron file");
+          continue;
+        }
+      } catch {
+        recordUnreadable(inv, candidate, "cron file");
+        continue;
+      }
     }
-    if (!isFile) continue;
-    const text = readText(abs);
+    const text = readConfigText(root, inv, candidate, "cron file");
     if (text === undefined) continue;
     const parsed = parseCronEnv(text);
     if (parsed.issues.length > 0) {
@@ -455,9 +954,45 @@ function inventoryEnvSurface(root: string, inv: Inventory): void {
     });
   }
 
-  // PAM environment files
-  for (const candidate of ["etc/security/pam_env.conf", "etc/environment"]) {
-    const text = readText(path.join(root, candidate));
+  // PAM environment files, including files referenced from pam.d
+  // pam_env.so lines (envfile= / conffile=).
+  const pamCandidates = new Set<string>(["etc/security/pam_env.conf", "etc/environment"]);
+  for (const name of listDirInRoot(root, inv, "etc/pam.d", "PAM configuration directory")) {
+    const candidate = `etc/pam.d/${name}`;
+    if (!exists(path.join(root, candidate))) continue;
+    const text = readConfigText(root, inv, candidate, "PAM configuration file");
+    if (text === undefined) continue;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.includes("pam_env.so")) continue;
+      for (const match of line.matchAll(/\b(?:envfile|conffile)=(\S+)/g)) {
+        const target = match[1] as string;
+        if (target.startsWith("/")) {
+          const relTarget = path.posix.normalize(target.slice(1));
+          if (!relTarget.startsWith("../")) pamCandidates.add(relTarget);
+          else recordUnreadable(inv, candidate, `PAM environment file outside the root: ${target}`);
+        } else {
+          inv.parseIssues.push({
+            path: candidate,
+            issues: [
+              {
+                line: 0,
+                message: `PAM environment file path is not absolute and cannot be resolved inside the root: ${target}`,
+              },
+            ],
+          });
+        }
+      }
+    }
+  }
+  for (const candidate of [...pamCandidates].sort()) {
+    const referenced = candidate !== "etc/security/pam_env.conf" && candidate !== "etc/environment";
+    if (!exists(path.join(root, candidate))) {
+      if (referenced) {
+        recordUnreadable(inv, candidate, "PAM environment file (referenced but missing)");
+      }
+      continue;
+    }
+    const text = readConfigText(root, inv, candidate, "PAM environment file");
     if (text === undefined) continue;
     const parsed = parsePamEnv(text);
     if (parsed.issues.length > 0) {
@@ -471,6 +1006,12 @@ function inventoryEnvSurface(root: string, inv: Inventory): void {
       variables: [...parsed.names],
     });
   }
+}
+
+function inventoryEnvSurface(root: string, inv: Inventory): void {
+  inventorySudoers(root, inv);
+  inventorySystemd(root, inv);
+  inventoryCronAndPam(root, inv);
 }
 
 export interface InventoryOptions {
@@ -491,12 +1032,13 @@ export function inventory(rootInput: string, options: InventoryOptions = {}): In
     root,
     os: {},
     libc: { kind: "unknown", evidence: [] },
-    patchEvidence: { found: false, searched: [] },
+    patchEvidence: { found: false, negated: false, searched: [] },
     locale: { present: false, evidence: [] },
     setuidBinaries: [],
-    walk: { entriesVisited: 0, truncated: false, skippedDirs: [] },
+    walk: { entriesVisited: 0, truncated: false, skippedDirs: [], unreadablePaths: [] },
     envSurface: [],
     parseIssues: [],
+    unreadable: [],
   };
   inventoryOs(root, inv);
   inventoryLibc(root, inv);
@@ -574,6 +1116,18 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
   const changelogUnreadable = inv.patchEvidence.searched.filter(
     (s) => s.status === "unreadable",
   );
+  const changelogEmpty = inv.patchEvidence.searched.filter((s) => s.status === "empty");
+  const changelogNegated = inv.patchEvidence.searched.filter(
+    (s) => s.negatedTerms.length > 0,
+  );
+  // EXPOSED needs complete changelog evidence: at least one
+  // non-empty changelog actually searched, and no empty, unreadable
+  // or negated-mention changelog anywhere in the candidate set.
+  const changelogComplete =
+    changelogSearched.length > 0 &&
+    changelogUnreadable.length === 0 &&
+    changelogEmpty.length === 0 &&
+    changelogNegated.length === 0;
 
   // glibc patch state: the evidence discipline is the product.
   if (inv.libc.kind === "glibc") {
@@ -586,7 +1140,7 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
         evidence: inv.libc.evidence,
       });
     } else if (inAffectedRange(inv.libc.version)) {
-      if (inv.patchEvidence.found) {
+      if (inv.patchEvidence.found && changelogNegated.length === 0) {
         findings.push({
           code: "GLIBC_PATCH_EVIDENCE_FOUND",
           severity: "info",
@@ -598,14 +1152,17 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
               .map((s) => `${s.path} mentions ${s.matchedTerms.join(", ")}`),
           ],
         });
-      } else if (changelogSearched.length === 0) {
+      } else if (!changelogComplete) {
         findings.push({
           code: "GLIBC_PATCH_STATE_UNKNOWN",
           severity: "review",
-          message: `glibc ${inv.libc.version} is in the affected range 2.2-2.44, but no package changelog could be searched, so patch state is unknown (not proven exposed, not proven patched).`,
+          message: `glibc ${inv.libc.version} is in the affected range 2.2-2.44, but changelog evidence is incomplete (searched non-empty: ${changelogSearched.length}, empty: ${changelogEmpty.length}, unreadable: ${changelogUnreadable.length}, negated mentions: ${changelogNegated.length}), so patch state is unknown (not proven exposed, not proven patched).`,
           evidence: [
             ...inv.libc.evidence,
             `searched: ${inv.patchEvidence.searched.map((s) => `${s.path} (${s.status})`).join(", ")}`,
+            ...changelogNegated.map(
+              (s) => `${s.path} mentions ${s.negatedTerms.join(", ")} in a not-fixed context`,
+            ),
           ],
         });
       } else if (rootSetuid.length > 0 && inv.locale.present) {
@@ -640,14 +1197,33 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
         message: `glibc ${inv.libc.version} is at or past the upstream fix version 2.45.`,
         evidence: inv.libc.evidence,
       });
+    } else {
+      // Below the affected range is a stated finding, never a
+      // silent CLEAR with zero findings.
+      findings.push({
+        code: "GLIBC_BELOW_AFFECTED_RANGE",
+        severity: "info",
+        message: `glibc ${inv.libc.version} is below the CVE-2026-136270 affected range 2.2-2.44, so this CVE does not apply. Other issues in a glibc this old are outside what atsecure assesses.`,
+        evidence: inv.libc.evidence,
+      });
     }
   } else if (inv.libc.kind === "musl") {
-    findings.push({
-      code: "NOT_GLIBC",
-      severity: "info",
-      message: "musl libc detected; CVE-2026-136270 is a glibc issue and does not apply.",
-      evidence: inv.libc.evidence,
-    });
+    if (inv.libc.weakEvidence) {
+      findings.push({
+        code: "MUSL_EVIDENCE_WEAK",
+        severity: "review",
+        message:
+          "The only musl evidence is an empty or dangling loader file name. A file name alone does not prove this tree runs musl, so libc patch state is unknown.",
+        evidence: inv.libc.evidence,
+      });
+    } else {
+      findings.push({
+        code: "NOT_GLIBC",
+        severity: "info",
+        message: "musl libc detected; CVE-2026-136270 is a glibc issue and does not apply.",
+        evidence: inv.libc.evidence,
+      });
+    }
   } else {
     findings.push({
       code: "GLIBC_VERSION_UNKNOWN",
@@ -657,18 +1233,40 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
       evidence: inv.libc.evidence.length > 0 ? inv.libc.evidence : ["no libc evidence found"],
     });
   }
-  if (changelogUnreadable.length > 0 && inv.libc.kind === "glibc") {
-    findings.push({
-      code: "CHANGELOG_UNREADABLE",
-      severity: "review",
-      message: "A package changelog exists but could not be read, so patch evidence is incomplete.",
-      evidence: changelogUnreadable.map((s) => s.path),
-    });
+  if (inv.libc.kind === "glibc") {
+    if (changelogUnreadable.length > 0) {
+      findings.push({
+        code: "CHANGELOG_UNREADABLE",
+        severity: "review",
+        message: "A package changelog exists but could not be read, so patch evidence is incomplete.",
+        evidence: changelogUnreadable.map((s) => s.path),
+      });
+    }
+    if (changelogEmpty.length > 0) {
+      findings.push({
+        code: "CHANGELOG_EMPTY",
+        severity: "review",
+        message:
+          "A package changelog exists but is empty, so it carries no patch evidence in either direction.",
+        evidence: changelogEmpty.map((s) => s.path),
+      });
+    }
+    if (changelogNegated.length > 0) {
+      findings.push({
+        code: "GLIBC_PATCH_MENTION_NEGATED",
+        severity: "review",
+        message:
+          "A package changelog mentions the CVE in a not-fixed context (for example NOT fixed or reverted), so the mention is not patch evidence and patch state is ambiguous.",
+        evidence: changelogNegated.map(
+          (s) => `${s.path} mentions ${s.negatedTerms.join(", ")} in a not-fixed context`,
+        ),
+      });
+    }
   }
 
   // Environment inheritance surface.
   for (const item of inv.envSurface) {
-    if (item.kind === "sudoers" && item.detail.startsWith("env_reset off")) {
+    if (item.kind === "sudoers" && item.envResetOff) {
       findings.push({
         code: "SUDO_ENV_RESET_OFF",
         severity: "review",
@@ -676,7 +1274,16 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
         path: item.path,
         evidence: [item.detail],
       });
-      continue;
+    }
+    if (item.kind === "sudoers" && item.setenv) {
+      findings.push({
+        code: "SUDO_SETENV_TAG",
+        severity: "review",
+        message:
+          "sudoers grants SETENV, so the caller can set environment variables for the privileged command.",
+        path: item.path,
+        evidence: [item.detail],
+      });
     }
     for (const variable of item.variables) {
       const entry = lookupVariable(variable);
@@ -731,7 +1338,7 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
     }
   }
 
-  // Unparseable inputs are findings.
+  // Unparseable and unreadable inputs are findings.
   for (const issueGroup of inv.parseIssues) {
     findings.push({
       code: "PARSE_ERROR",
@@ -739,6 +1346,15 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
       message: `Could not fully parse ${issueGroup.path}; its environment inheritance cannot be judged from this tree.`,
       path: issueGroup.path,
       evidence: issueGroup.issues.map((i) => `line ${i.line}: ${i.message}`),
+    });
+  }
+  for (const unreadable of inv.unreadable) {
+    findings.push({
+      code: "CONFIG_UNREADABLE",
+      severity: "review",
+      message: `${unreadable.what} exists in the tree but could not be read or resolved inside the root, so what it configures cannot be judged from this tree.`,
+      path: unreadable.path,
+      evidence: [`${unreadable.what}: ${unreadable.path}`],
     });
   }
   if (inv.walk.truncated) {
@@ -749,45 +1365,95 @@ export function check(rootInput: string, options: CheckOptions = {}): CheckResul
       evidence: [`entries visited: ${inv.walk.entriesVisited}`],
     });
   }
+  if (inv.walk.unreadablePaths.length > 0) {
+    findings.push({
+      code: "WALK_UNREADABLE_PATHS",
+      severity: "review",
+      message: `The setuid walk could not enter or stat ${inv.walk.unreadablePaths.length} path(s); setuid binaries may be hidden there, so the inventory may be incomplete.`,
+      evidence: inv.walk.unreadablePaths.slice(0, 50),
+    });
+  }
 
-  // Policy allowlist with expiry.
+  // Dedupe identical findings (same code, path, variable, message).
+  const seen = new Set<string>();
+  const deduped = findings.filter((finding) => {
+    const key = `${findingKey(finding)}|${finding.message}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  // Policy allowlist with expiry. Policy can suppress REVIEW
+  // findings only: a critical EXPOSED finding can never be
+  // allowlisted away, and an entry without owner, rationale and a
+  // valid expiry suppresses nothing.
   const suppressed: Finding[] = [];
-  let active = findings;
+  let active = deduped;
   if (options.policy) {
-    const expiredFindings: Finding[] = [];
-    for (const entry of options.policy.allowlist) {
+    const policyFindings: Finding[] = [];
+    const entryState = options.policy.allowlist.map((entry) => {
       const expiry = entry.expiry ? new Date(entry.expiry) : undefined;
-      const expired =
-        !expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() < now.getTime();
-      if (expired) {
-        expiredFindings.push({
+      const expiryValid =
+        expiry !== undefined &&
+        !Number.isNaN(expiry.getTime()) &&
+        expiry.getTime() >= now.getTime();
+      const complete =
+        typeof entry.owner === "string" &&
+        entry.owner.trim() !== "" &&
+        typeof entry.rationale === "string" &&
+        entry.rationale.trim() !== "";
+      return { entry, expiryValid, complete, usable: expiryValid && complete };
+    });
+    for (const { entry, expiryValid, complete } of entryState) {
+      const label = entry.code ?? entry.id ?? entry.path ?? "unnamed";
+      if (!expiryValid) {
+        policyFindings.push({
           code: "POLICY_ALLOWLIST_EXPIRED",
           severity: "review",
-          message: `Policy allowlist entry (${entry.code ?? entry.id ?? entry.path ?? "unnamed"}, owner ${entry.owner ?? "unknown"}) has expired or has no valid expiry, so it no longer suppresses anything.`,
+          message: `Policy allowlist entry (${label}, owner ${entry.owner ?? "unknown"}) has expired or has no valid expiry, so it no longer suppresses anything.`,
           path: entry.path,
           evidence: [
             `expiry: ${entry.expiry ?? "(missing)"}`,
             `rationale: ${entry.rationale ?? "(missing)"}`,
           ],
         });
+      } else if (!complete) {
+        policyFindings.push({
+          code: "POLICY_ENTRY_INCOMPLETE",
+          severity: "review",
+          message: `Policy allowlist entry (${label}) has no owner or no rationale, so it suppresses nothing.`,
+          path: entry.path,
+          evidence: [
+            `owner: ${entry.owner ?? "(missing)"}`,
+            `rationale: ${entry.rationale ?? "(missing)"}`,
+            `expiry: ${entry.expiry ?? "(missing)"}`,
+          ],
+        });
       }
     }
-    active = findings.filter((finding) => {
-      const match = options.policy?.allowlist.find((entry) => {
-        const expiry = entry.expiry ? new Date(entry.expiry) : undefined;
-        const valid =
-          expiry !== undefined &&
-          !Number.isNaN(expiry.getTime()) &&
-          expiry.getTime() >= now.getTime();
-        return valid && policyMatches(entry, finding);
-      });
-      if (match && finding.severity !== "info") {
-        suppressed.push(finding);
-        return false;
+    active = deduped.filter((finding) => {
+      const match = entryState.find(
+        ({ entry, usable }) => usable && policyMatches(entry, finding),
+      );
+      if (!match) return true;
+      if (finding.severity === "critical") {
+        policyFindings.push({
+          code: "POLICY_CRITICAL_NOT_SUPPRESSIBLE",
+          severity: "review",
+          message: `Policy allowlist entry (${match.entry.code ?? match.entry.id ?? match.entry.path ?? "unnamed"}) matches critical finding ${finding.code}, but policy cannot suppress a critical EXPOSED finding.`,
+          path: finding.path,
+          evidence: [
+            `critical finding kept: ${finding.code}`,
+            `policy owner: ${match.entry.owner ?? "unknown"}`,
+          ],
+        });
+        return true;
       }
-      return true;
+      if (finding.severity === "info") return true;
+      suppressed.push(finding);
+      return false;
     });
-    active = [...active, ...expiredFindings];
+    active = [...active, ...policyFindings];
   }
 
   const hasCritical = active.some((f) => f.severity === "critical");
@@ -828,6 +1494,7 @@ export interface Receipt {
     setuidBinaries: SetuidBinary[];
     envSurface: EnvSurfaceItem[];
     walk: Inventory["walk"];
+    unreadable: UnreadablePath[];
   };
   patchEvidence: Inventory["patchEvidence"];
   baselineDiff?: BaselineDiff;
@@ -859,6 +1526,7 @@ export function receipt(result: CheckResult, now: Date = new Date()): Receipt {
       setuidBinaries: inv.setuidBinaries,
       envSurface: inv.envSurface,
       walk: inv.walk,
+      unreadable: inv.unreadable,
     },
     patchEvidence: inv.patchEvidence,
     baselineDiff: result.baselineDiff,

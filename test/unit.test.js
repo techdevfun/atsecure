@@ -10,6 +10,7 @@ import {
   inAffectedRange,
   parseCronEnv,
   parseDpkgStatus,
+  parseEnvironmentFile,
   parseOsRelease,
   parsePamEnv,
   parseSudoers,
@@ -36,7 +37,7 @@ test("os-release: malformed line is an issue, not a skip", () => {
 
 test("dpkg status: packages parsed, continuations ignored", () => {
   const parsed = parseDpkgStatus(
-    "Package: libc6\nVersion: 2.36-9+deb12u7\nDescription: GNU C Library\n continuation line\n\nPackage: bash\nVersion: 5.2.15-2\n",
+    "Package: libc6\nVersion: 2.36-9+deb12u7\nStatus: install ok installed\nDescription: GNU C Library\n continuation line\n\nPackage: bash\nVersion: 5.2.15-2\nStatus: hold ok installed\n",
   );
   assert.equal(parsed.packages.get("libc6"), "2.36-9+deb12u7");
   assert.equal(parsed.packages.get("bash"), "5.2.15-2");
@@ -44,7 +45,7 @@ test("dpkg status: packages parsed, continuations ignored", () => {
 });
 
 test("dpkg status: stanza missing Version is an issue", () => {
-  const parsed = parseDpkgStatus("Package: libc6\nArchitecture: amd64\n");
+  const parsed = parseDpkgStatus("Package: libc6\nStatus: install ok installed\nArchitecture: amd64\n");
   assert.equal(parsed.packages.size, 0);
   assert.equal(parsed.issues.length, 1);
 });
@@ -113,7 +114,7 @@ test("systemd unit: root service environment names only", () => {
   );
   assert.equal(parsed.user, "root");
   assert.deepEqual(parsed.environmentNames, ["LD_PRELOAD", "OTHER"]);
-  assert.deepEqual(parsed.environmentFiles, ["/etc/default/app"]);
+  assert.deepEqual(parsed.environmentFiles, [{ path: "/etc/default/app", optional: true }]);
 });
 
 test("systemd unit: malformed line is an issue", () => {
@@ -168,4 +169,114 @@ test("registry: every entry carries provenance", () => {
     assert.ok(entry.why.length > 10, entry.name);
     assert.ok(entry.source.length > 5, entry.name);
   }
+});
+
+// --- gap-fill regression tests: council round 1 false-CLEAR probes ---
+
+test("dpkg status: removed package stanza is not installed evidence", () => {
+  const parsed = parseDpkgStatus(
+    "Package: libc6\nVersion: 2.36-9+deb12u7\nStatus: deinstall ok config-files\n\n" +
+      "Package: musl\nVersion: 1.2.5-1\nStatus: purge ok not-installed\n",
+  );
+  assert.equal(parsed.packages.has("libc6"), false);
+  assert.equal(parsed.packages.has("musl"), false);
+  assert.equal(parsed.notInstalled.length, 2);
+  assert.equal(parsed.notInstalled[0].status, "deinstall ok config-files");
+  assert.equal(parsed.issues.length, 0);
+});
+
+test("dpkg status: missing Status is ambiguous, never silent", () => {
+  const parsed = parseDpkgStatus("Package: libc6\nVersion: 2.36-9+deb12u7\n");
+  assert.equal(parsed.packages.get("libc6"), "2.36-9+deb12u7");
+  assert.equal(parsed.issues.length, 1);
+  assert.match(parsed.issues[0].message, /no Status field/);
+});
+
+test("changelog search: NOT fixed / reverted mention is not patch evidence", () => {
+  const negated = searchChangelog(
+    "glibc (2.36-9+deb12u8)\n\n  * CVE-2026-136270 NOT fixed in this release, reverted.\n",
+  );
+  assert.equal(negated.found, false);
+  assert.deepEqual(negated.negatedTerms, ["CVE-2026-136270"]);
+  const wrapped = searchChangelog("  * CVE-2026-136270:\n    still vulnerable, fix pending.\n");
+  assert.equal(wrapped.found, false);
+  assert.equal(wrapped.negatedTerms.length, 1);
+  const fixed = searchChangelog("  * Fix CVE-2026-136270 (GLIBC-SA-2026-0033).\n");
+  assert.equal(fixed.found, true);
+  assert.equal(fixed.negatedTerms.length, 0);
+});
+
+test("sudoers: scoped Defaults (user, host, command, runas) are parsed", () => {
+  for (const line of [
+    'Defaults:root env_keep += "OUTPUT_CHARSET"',
+    'Defaults@buildhost env_keep += "OUTPUT_CHARSET"',
+    'Defaults!/usr/bin/su env_keep += "OUTPUT_CHARSET"',
+    'Defaults>root env_keep += "OUTPUT_CHARSET"',
+    'Defaults!/usr/bin/su, /bin/mount env_keep += "OUTPUT_CHARSET"',
+    'Defaults:alice, bob env_keep += "OUTPUT_CHARSET"',
+  ]) {
+    const parsed = parseSudoers(line + "\n");
+    assert.deepEqual(parsed.effectiveEnvKeep, ["OUTPUT_CHARSET"], line);
+    assert.equal(parsed.issues.length, 0, line);
+  }
+});
+
+test("sudoers: line continuation inside env_keep keeps both variables", () => {
+  const parsed = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET \\\n  LD_PRELOAD"\n',
+  );
+  assert.deepEqual(parsed.effectiveEnvKeep, ["OUTPUT_CHARSET", "LD_PRELOAD"]);
+  assert.equal(parsed.issues.length, 0);
+});
+
+test("sudoers: SETENV tag and Defaults setenv are recorded, NOSETENV is not", () => {
+  const parsed = parseSudoers(
+    "alice ALL=(root) SETENV: /usr/bin/su\nbob ALL=(root) NOSETENV: /usr/bin/su\n",
+  );
+  assert.equal(parsed.setenvTags.length, 1);
+  assert.match(parsed.setenvTags[0], /alice/);
+  const flag = parseSudoers("Defaults setenv\n");
+  assert.equal(flag.setenvDefault, true);
+});
+
+test("sudoers: env_delete is honored and env_check is recorded", () => {
+  const parsed = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET LD_PRELOAD"\n' +
+      'Defaults env_delete += "OUTPUT_CHARSET"\n' +
+      'Defaults env_check += "GCONV_PATH"\n',
+  );
+  assert.deepEqual(parsed.effectiveEnvKeep, ["LD_PRELOAD"]);
+  assert.deepEqual(parsed.envCheck, ["GCONV_PATH"]);
+});
+
+test("sudoers: include directives are recorded for the core to follow", () => {
+  const parsed = parseSudoers("@includedir /etc/sudoers.d\n#include /etc/sudoers.local\n");
+  assert.deepEqual(parsed.includes, [
+    { path: "/etc/sudoers.d", directory: true },
+    { path: "/etc/sudoers.local", directory: false },
+  ]);
+});
+
+test("systemd unit: Environment reset, PassEnvironment, optional EnvironmentFile", () => {
+  const parsed = parseSystemdUnit(
+    "[Service]\nEnvironment=LD_PRELOAD=/tmp/x.so\nEnvironment=\n" +
+      "Environment=GCONV_PATH=/tmp/y\nPassEnvironment=OUTPUT_CHARSET OTHER\n" +
+      "EnvironmentFile=/etc/app.env\nEnvironmentFile=-/etc/maybe.env\n",
+  );
+  assert.equal(parsed.environmentReset, true);
+  assert.deepEqual(parsed.environmentNames, ["GCONV_PATH"]);
+  assert.deepEqual(parsed.passEnvironmentNames, ["OUTPUT_CHARSET", "OTHER"]);
+  assert.deepEqual(parsed.environmentFiles, [
+    { path: "/etc/app.env", optional: false },
+    { path: "/etc/maybe.env", optional: true },
+  ]);
+});
+
+test("environment file: names only, comments, export prefix, continuation", () => {
+  const parsed = parseEnvironmentFile(
+    "# comment\nLD_PRELOAD=/tmp/secret.so\nexport OUTPUT_CHARSET=UTF-7\n" +
+      "LONG=value \\\n  continued\nBROKEN LINE\n",
+  );
+  assert.deepEqual(parsed.names, ["LD_PRELOAD", "OUTPUT_CHARSET", "LONG"]);
+  assert.equal(parsed.issues.length, 1);
 });

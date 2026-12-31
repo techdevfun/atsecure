@@ -1,6 +1,7 @@
 # Synthetic example data, format-faithful. Not recorded from a real distro.
 Package: libc6
 Version: 2.36-9+deb12u8
+Status: install ok installed
 Architecture: amd64
 Description: GNU C Library: Shared libraries
 

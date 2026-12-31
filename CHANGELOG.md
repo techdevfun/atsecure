@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Evidence-discipline hardening: scoped sudoers Defaults, line
+  continuations and SETENV tags are audited and env_delete is
+  honored; systemd drop-ins and EnvironmentFile contents are read
+  (names only); configuration that exists but cannot be read, and
+  directories the setuid walk cannot enter, are REVIEW findings
+  instead of silent skips; EXPOSED requires complete changelog
+  evidence (a non-empty changelog searched, none empty, unreadable
+  or carrying a not-fixed mention); dpkg Status is respected; glibc
+  below the affected range and weak musl name-only evidence are
+  explicit findings; a policy allowlist can no longer suppress a
+  critical EXPOSED finding.
+
 ## 0.1.0 - 2026-12-31
 
 - First release. `inventory` and `check` for a root filesystem tree:

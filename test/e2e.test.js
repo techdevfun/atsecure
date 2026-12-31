@@ -24,12 +24,16 @@ function write(root, rel, content) {
   fs.writeFileSync(abs, content);
 }
 
-function makeTree(t, { changelog, sudoers, systemd, cron } = {}) {
+function makeTree(t, { changelog, sudoers, systemd, cron, files, dpkg } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "atsecure-e2e-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const root = path.join(tmp, "rootfs");
   write(root, "etc/os-release", 'PRETTY_NAME="Debian GNU/Linux 12"\nID=debian\nVERSION_ID="12"\n');
-  write(root, "var/lib/dpkg/status", "Package: libc6\nVersion: 2.36-9+deb12u7\n\n");
+  write(
+    root,
+    "var/lib/dpkg/status",
+    dpkg ?? "Package: libc6\nVersion: 2.36-9+deb12u7\nStatus: install ok installed\n\n",
+  );
   if (changelog !== undefined) {
     write(root, "usr/share/doc/libc6/changelog.Debian", changelog);
   }
@@ -41,6 +45,13 @@ function makeTree(t, { changelog, sudoers, systemd, cron } = {}) {
   if (sudoers) write(root, "etc/sudoers.d/keep", sudoers);
   if (systemd) write(root, "etc/systemd/system/app.service", systemd);
   if (cron) write(root, "etc/crontab", cron);
+  for (const [rel, content] of Object.entries(files ?? {})) {
+    if (content === null) {
+      fs.mkdirSync(path.join(root, rel), { recursive: true });
+    } else {
+      write(root, rel, content);
+    }
+  }
   const owners = path.join(tmp, "owners.json");
   fs.writeFileSync(owners, JSON.stringify({ "usr/bin/su": 0 }));
   return { tmp, root, owners };
@@ -248,4 +259,334 @@ test("mcp: handshake, tools list and a check call", async (t) => {
   const callResult = JSON.parse(responses[2].result.content[0].text);
   assert.equal(callResult.verdict, "CLEAR");
   child.stdin.end();
+});
+
+// --- gap-fill regression tests: council round 1 false-CLEAR probes ---
+// Each test locks the verdict and exit code for one probe the
+// independent council found wrong. Patched trees must not verdict
+// CLEAR when the environment surface carries a dangerous variable
+// through a standard config shape.
+
+test("check: scoped sudoers Defaults env_keep is REVIEW, never silent CLEAR", (t) => {
+  for (const line of [
+    'Defaults:root env_keep += "OUTPUT_CHARSET"',
+    'Defaults!/usr/bin/su env_keep += "OUTPUT_CHARSET"',
+    'Defaults@buildhost env_keep += "OUTPUT_CHARSET"',
+    'Defaults>root env_keep += "OUTPUT_CHARSET"',
+  ]) {
+    const { root, owners } = makeTree(t, {
+      changelog: CHANGELOG_CVE,
+      sudoers: line + "\n",
+    });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, line);
+    assert.match(stdout, /verdict: REVIEW/, line);
+    assert.match(stdout, /SUDO_ENV_KEEP_DANGEROUS .* OUTPUT_CHARSET/, line);
+  }
+});
+
+test("check: sudoers line continuation and SETENV tag are REVIEW", (t) => {
+  const cont = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    sudoers: 'Defaults env_keep += "OUTPUT_CHARSET \\\n  LD_PRELOAD"\n',
+  });
+  const contRun = run(["check", "--root", cont.root, "--owners", cont.owners]);
+  assert.equal(contRun.status, 1);
+  assert.match(contRun.stdout, /SUDO_ENV_KEEP_DANGEROUS .* OUTPUT_CHARSET/);
+  assert.match(contRun.stdout, /SUDO_ENV_KEEP_DANGEROUS .* LD_PRELOAD/);
+
+  const setenv = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: { "etc/sudoers": "alice ALL=(root) SETENV: /usr/bin/su\n" },
+  });
+  const setenvRun = run(["check", "--root", setenv.root, "--owners", setenv.owners]);
+  assert.equal(setenvRun.status, 1);
+  assert.match(setenvRun.stdout, /SUDO_SETENV_TAG/);
+});
+
+test("check: env_delete honored, env_reset off reported exactly once", (t) => {
+  const deleted = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    sudoers:
+      'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_delete += "OUTPUT_CHARSET"\n',
+  });
+  const deletedRun = run(["check", "--root", deleted.root, "--owners", deleted.owners]);
+  assert.equal(deletedRun.status, 0);
+  assert.match(deletedRun.stdout, /verdict: CLEAR/);
+
+  const resetOff = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    sudoers: "Defaults !env_reset\n",
+  });
+  const resetRun = run(["check", "--root", resetOff.root, "--owners", resetOff.owners]);
+  assert.equal(resetRun.status, 1);
+  assert.equal(resetRun.stdout.match(/SUDO_ENV_RESET_OFF/g).length, 1);
+});
+
+test("check: systemd drop-in Environment is REVIEW with the drop-in path", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nExecStart=/usr/bin/app\n",
+    files: {
+      "etc/systemd/system/app.service.d/10-env.conf":
+        "[Service]\nEnvironment=LD_PRELOAD=/tmp/secret.so\n",
+    },
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /SYSTEMD_ENV_DANGEROUS etc\/systemd\/system\/app\.service\.d\/10-env\.conf LD_PRELOAD/);
+  assert.doesNotMatch(stdout, /secret\.so/);
+});
+
+test("check: systemd EnvironmentFile contents are read, names only", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nEnvironmentFile=/etc/app.env\nExecStart=/usr/bin/app\n",
+    files: { "etc/app.env": "LD_PRELOAD=/tmp/secret.so\nOUTPUT_CHARSET=UTF-7\n" },
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /SYSTEMD_ENV_DANGEROUS etc\/app\.env LD_PRELOAD/);
+  assert.match(stdout, /SYSTEMD_ENV_DANGEROUS etc\/app\.env OUTPUT_CHARSET/);
+  assert.doesNotMatch(stdout, /secret\.so/);
+  assert.doesNotMatch(stdout, /UTF-7/);
+});
+
+test("check: missing or unreadable EnvironmentFile is REVIEW, optional missing is not", (t) => {
+  const missing = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nEnvironmentFile=/etc/app.env\nExecStart=/usr/bin/app\n",
+  });
+  const missingRun = run(["check", "--root", missing.root, "--owners", missing.owners]);
+  assert.equal(missingRun.status, 1);
+  assert.match(missingRun.stdout, /CONFIG_UNREADABLE etc\/app\.env/);
+
+  const optional = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nEnvironmentFile=-/etc/app.env\nExecStart=/usr/bin/app\n",
+  });
+  const optionalRun = run(["check", "--root", optional.root, "--owners", optional.owners]);
+  assert.equal(optionalRun.status, 0);
+  assert.match(optionalRun.stdout, /verdict: CLEAR/);
+
+  const unreadable = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nEnvironmentFile=/etc/app.env\nExecStart=/usr/bin/app\n",
+    files: { "etc/app.env": null },
+  });
+  const unreadableRun = run(["check", "--root", unreadable.root, "--owners", unreadable.owners]);
+  assert.equal(unreadableRun.status, 1);
+  assert.match(unreadableRun.stdout, /CONFIG_UNREADABLE etc\/app\.env/);
+});
+
+test("check: config that exists but cannot be read is REVIEW, never silent CLEAR", (t) => {
+  // A directory where a config file belongs is the portable proxy
+  // for an unreadable file (chmod 600 root-owned, read as non-root).
+  const sudoersDir = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: { "etc/sudoers.d/keep": null },
+  });
+  const sudoersRun = run(["check", "--root", sudoersDir.root, "--owners", sudoersDir.owners]);
+  assert.equal(sudoersRun.status, 1);
+  assert.match(sudoersRun.stdout, /CONFIG_UNREADABLE etc\/sudoers\.d\/keep/);
+
+  const unitDir = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: { "etc/systemd/system/app.service": null },
+  });
+  const unitRun = run(["check", "--root", unitDir.root, "--owners", unitDir.owners]);
+  assert.equal(unitRun.status, 1);
+  assert.match(unitRun.stdout, /CONFIG_UNREADABLE etc\/systemd\/system\/app\.service/);
+});
+
+test("check: empty changelog blocks EXPOSED, alone and with a corrupt .gz", (t) => {
+  const emptyOnly = makeTree(t, { changelog: "" });
+  const emptyRun = run(["check", "--root", emptyOnly.root, "--owners", emptyOnly.owners]);
+  assert.equal(emptyRun.status, 1);
+  assert.match(emptyRun.stdout, /verdict: REVIEW/);
+  assert.match(emptyRun.stdout, /CHANGELOG_EMPTY/);
+
+  const emptyAndCorrupt = makeTree(t, {
+    changelog: "",
+    files: { "usr/share/doc/libc6/changelog.Debian.gz": "not gzip data" },
+  });
+  const bothRun = run([
+    "check", "--root", emptyAndCorrupt.root, "--owners", emptyAndCorrupt.owners,
+  ]);
+  assert.equal(bothRun.status, 1);
+  assert.match(bothRun.stdout, /verdict: REVIEW/);
+  assert.doesNotMatch(bothRun.stdout, /GLIBC_EXPOSED/);
+});
+
+test("check: corrupt .gz beside a searched changelog blocks EXPOSED", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_NO_CVE,
+    files: { "usr/share/doc/libc6/changelog.Debian.gz": "not gzip data" },
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /verdict: REVIEW/);
+  assert.match(stdout, /CHANGELOG_UNREADABLE/);
+  assert.doesNotMatch(stdout, /GLIBC_EXPOSED/);
+});
+
+test("check: NOT fixed / reverted changelog mention is REVIEW, never CLEAR", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog:
+      "glibc (2.36-9+deb12u8)\n\n  * CVE-2026-136270 NOT fixed in this release, reverted.\n",
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /verdict: REVIEW/);
+  assert.match(stdout, /GLIBC_PATCH_MENTION_NEGATED/);
+});
+
+test("check: dpkg deinstall stanza does not count as installed glibc", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_NO_CVE,
+    dpkg: "Package: libc6\nVersion: 2.36-9+deb12u7\nStatus: deinstall ok config-files\n\n",
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /verdict: REVIEW/);
+  assert.doesNotMatch(stdout, /GLIBC_EXPOSED/);
+  assert.match(stdout, /not installed \(Status: deinstall ok config-files\)/);
+});
+
+test("check: glibc below the affected range is an explicit finding, not silent", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_NO_CVE,
+    dpkg: "Package: libc6\nVersion: 2.1-1\nStatus: install ok installed\n\n",
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 0);
+  assert.match(stdout, /verdict: CLEAR/);
+  assert.match(stdout, /GLIBC_BELOW_AFFECTED_RANGE/);
+});
+
+test("check: musl name-only empty loader file is REVIEW, package evidence is CLEAR", (t) => {
+  const weak = makeTree(t, {
+    dpkg: "Package: bash\nVersion: 5.2.15-2\nStatus: install ok installed\n\n",
+    files: { "lib/ld-musl-x86_64.so.1": "" },
+  });
+  const weakRun = run(["check", "--root", weak.root, "--owners", weak.owners]);
+  assert.equal(weakRun.status, 1);
+  assert.match(weakRun.stdout, /MUSL_EVIDENCE_WEAK/);
+
+  const strong = makeTree(t, {
+    dpkg: "Package: bash\nVersion: 5.2.15-2\nStatus: install ok installed\n\n",
+    files: {
+      "lib/apk/db/installed": "P:musl\nV:1.2.5-r0\n\n",
+      "lib/ld-musl-x86_64.so.1": "synthetic musl loader placeholder\n",
+    },
+  });
+  const strongRun = run(["check", "--root", strong.root, "--owners", strong.owners]);
+  assert.equal(strongRun.status, 0);
+  assert.match(strongRun.stdout, /NOT_GLIBC/);
+});
+
+test("check: policy cannot suppress a critical EXPOSED finding", (t) => {
+  const { tmp, root, owners } = makeTree(t, { changelog: CHANGELOG_NO_CVE });
+  const policyPath = path.join(tmp, "policy.json");
+  fs.writeFileSync(
+    policyPath,
+    JSON.stringify({
+      allowlist: [
+        {
+          code: "GLIBC_EXPOSED_CVE_2026_136270",
+          owner: "platform-team",
+          rationale: "attempted suppression fixture",
+          expiry: "2999-01-01",
+        },
+      ],
+    }),
+  );
+  const { status, stdout } = run([
+    "check", "--root", root, "--owners", owners, "--policy", policyPath,
+  ]);
+  assert.equal(status, 2);
+  assert.match(stdout, /verdict: EXPOSED/);
+  assert.match(stdout, /POLICY_CRITICAL_NOT_SUPPRESSIBLE/);
+});
+
+test("check: policy entry without owner or rationale suppresses nothing", (t) => {
+  const { tmp, root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    sudoers: 'Defaults env_keep += "OUTPUT_CHARSET"\n',
+  });
+  const policyPath = path.join(tmp, "policy.json");
+  fs.writeFileSync(
+    policyPath,
+    JSON.stringify({
+      allowlist: [{ code: "SUDO_ENV_KEEP_DANGEROUS", expiry: "2999-01-01" }],
+    }),
+  );
+  const { status, stdout } = run([
+    "check", "--root", root, "--owners", owners, "--policy", policyPath,
+  ]);
+  assert.equal(status, 1);
+  assert.match(stdout, /verdict: REVIEW/);
+  assert.match(stdout, /POLICY_ENTRY_INCOMPLETE/);
+});
+
+test("check: non-root service drop-in does not flag, root drop-in does", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    systemd: "[Service]\nUser=alice\nExecStart=/usr/bin/app\n",
+    files: {
+      "etc/systemd/system/app.service.d/10-env.conf":
+        "[Service]\nEnvironment=LD_PRELOAD=/tmp/x.so\n",
+    },
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 0);
+  assert.match(stdout, /verdict: CLEAR/);
+});
+
+test("check: sudoers include target and PAM envfile reference are audited", (t) => {
+  const included = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: {
+      "etc/sudoers": "@include /etc/sudoers.local\n",
+      "etc/sudoers.local": 'Defaults env_keep += "OUTPUT_CHARSET"\n',
+    },
+  });
+  const includedRun = run(["check", "--root", included.root, "--owners", included.owners]);
+  assert.equal(includedRun.status, 1);
+  assert.match(includedRun.stdout, /SUDO_ENV_KEEP_DANGEROUS etc\/sudoers\.local OUTPUT_CHARSET/);
+
+  const pam = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: {
+      "etc/pam.d/sshd": "auth required pam_env.so envfile=/etc/pam-env-extra\n",
+      "etc/pam-env-extra": "LD_PRELOAD=/tmp/secret.so\n",
+    },
+  });
+  const pamRun = run(["check", "--root", pam.root, "--owners", pam.owners]);
+  assert.equal(pamRun.status, 1);
+  assert.match(pamRun.stdout, /PAM_ENV_DANGEROUS etc\/pam-env-extra LD_PRELOAD/);
+  assert.doesNotMatch(pamRun.stdout, /secret\.so/);
+});
+
+test("check: unreadable directory in the setuid walk is REVIEW", (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("running as root: permission bits do not block the walk");
+    return;
+  }
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: { "opt/hidden/placeholder": "x\n" },
+  });
+  const hidden = path.join(root, "opt", "hidden");
+  fs.chmodSync(hidden, 0o000);
+  t.after(() => {
+    try {
+      fs.chmodSync(hidden, 0o755);
+    } catch {
+      // best effort cleanup
+    }
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /WALK_UNREADABLE_PATHS/);
 });

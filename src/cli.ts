@@ -34,12 +34,16 @@ Usage:
   atsecure mcp
 
 Verdicts and exit codes (check):
-  EXPOSED  exit 2  affected glibc, no patch evidence, root setuid and
-                   locale present
-  REVIEW   exit 1  patch state unknown, or an inheritance/surface
-                   finding needs a human decision
-  CLEAR    exit 0  fixed glibc, musl, or patch evidence found, and no
-                   REVIEW findings
+  EXPOSED  exit 2  affected glibc, complete changelog evidence with
+                   no patch mention, root setuid and locale present;
+                   policy can never suppress this verdict
+  REVIEW   exit 1  patch state unknown (missing, empty, unreadable or
+                   negated changelog evidence), unreadable config,
+                   or an inheritance/surface finding needs a human
+                   decision
+  CLEAR    exit 0  fixed glibc, glibc below the affected range, musl
+                   with package or loader evidence, or patch evidence
+                   found, and no REVIEW findings
 
 atsecure is defensive evidence tooling. It never runs setuid binaries,
 never sets OUTPUT_CHARSET or any dangerous variable, and works offline.
@@ -106,8 +110,18 @@ function formatInventory(inv: Inventory): string {
     lines.push(
       `  searched: ${searched.path} (${searched.status}${
         searched.matchedTerms.length > 0 ? `, matched ${searched.matchedTerms.join(", ")}` : ""
+      }${
+        searched.negatedTerms.length > 0
+          ? `, negated mention ${searched.negatedTerms.join(", ")}`
+          : ""
       })`,
     );
+  }
+  if (inv.unreadable.length > 0) {
+    lines.push(`unreadable configuration: ${inv.unreadable.length} path(s)`);
+    for (const item of inv.unreadable) {
+      lines.push(`  ${item.path} (${item.what})`);
+    }
   }
   lines.push(`locale/translation present: ${inv.locale.present ? "yes" : "no"}`);
   for (const evidence of inv.locale.evidence) lines.push(`  evidence: ${evidence}`);
@@ -122,6 +136,10 @@ function formatInventory(inv: Inventory): string {
   lines.push(
     `walk: ${inv.walk.entriesVisited} entries${inv.walk.truncated ? " (truncated at cap)" : ""}${
       inv.walk.skippedDirs.length > 0 ? `, skipped ${inv.walk.skippedDirs.join(", ")}` : ""
+    }${
+      inv.walk.unreadablePaths.length > 0
+        ? `, ${inv.walk.unreadablePaths.length} unreadable path(s)`
+        : ""
     }`,
   );
   lines.push(`environment inheritance surface: ${inv.envSurface.length} item(s)`);

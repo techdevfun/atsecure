@@ -26,7 +26,7 @@ npm run build
 node dist/cli.js --help
 ```
 
-The npm package name is reserved for a future release; until it is published, install from source as above.
+atsecure is not published to the npm registry yet (the name was checked free on 2026-12-31; it is not reserved). Until a registry release exists, install from source as above.
 
 ## Five-minute quickstart
 
@@ -53,7 +53,7 @@ Point `--root` at an extracted image rootfs, a mounted snapshot, or a live root 
 
 | Command | What it does |
 | --- | --- |
-| `inventory --root <dir> [--json]` | OS identity, glibc/musl evidence, changelog search locations, locale presence, setuid/setgid binaries, sudo/systemd/cron/PAM environment surface |
+| `inventory --root <dir> [--json]` | OS identity, glibc/musl evidence, changelog search locations with status, locale presence, setuid/setgid binaries, sudo/systemd (units, drop-ins, EnvironmentFile contents)/cron/PAM environment surface, unreadable configuration paths |
 | `check --root <dir> [--json] [--sarif f] [--out receipt.json] [--policy p.json] [--baseline receipt.json]` | Verdict plus findings; policy allowlist with expiry; baseline diff; SARIF for code scanning |
 | `replay` | Four synthetic rootfs cases: vulnerable, patched, env_keep, musl |
 | `explain [cve\|env\|limits]` | Advisory facts, why inheritance matters, honest limits, with sources and checked date |
@@ -65,19 +65,29 @@ Point `--root` at an extracted image rootfs, a mounted snapshot, or a live root 
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| EXPOSED | 2 | glibc in 2.2-2.44, package changelogs were searched and carry no CVE-2026-136270 / GLIBC-SA-2026-0033 evidence, a root-owned setuid binary is present, and locale/translation data is present |
-| REVIEW | 1 | Patch state unknown (no changelog to search, unreadable changelog, or undetectable glibc version), or an inheritance/surface finding: sudo env_keep or env_reset off, systemd root service or cron setting a dangerous variable, non-root or world-writable setuid, setuid in a world-writable directory, expired allowlist entry, unparseable config |
-| CLEAR | 0 | glibc 2.45 or newer, musl/non-glibc, or patch evidence found, and no REVIEW findings |
+| EXPOSED | 2 | glibc in 2.2-2.44, at least one non-empty package changelog was searched and carries no CVE-2026-136270 / GLIBC-SA-2026-0033 mention, no changelog in the candidate set is empty, unreadable or carrying a not-fixed mention, a root-owned setuid binary is present, and locale/translation data is present. A policy allowlist can never suppress this verdict |
+| REVIEW | 1 | Patch state unknown (no changelog to search, an empty or unreadable changelog, a changelog mention in a not-fixed context, weak musl name-only evidence, or undetectable glibc version), configuration that exists but cannot be read, a directory the setuid walk cannot enter, or an inheritance/surface finding: sudo env_keep, env_check, env_reset off or SETENV, systemd root service, drop-in or EnvironmentFile setting a dangerous variable, cron or PAM setting a dangerous variable, non-root or world-writable setuid, setuid in a world-writable directory, expired or incomplete allowlist entry, unparseable config |
+| CLEAR | 0 | glibc 2.45 or newer, glibc below the affected range (reported as an explicit finding), musl with package or loader-file evidence, or patch evidence found, and no REVIEW findings. A policy allowlist can suppress REVIEW findings only, and only with an owner, a rationale and a valid expiry; suppressed findings stay listed in the receipt |
 
 ## How patch evidence works
 
 Version-in-range is not proof, in either direction. Distributions backport the fix without bumping the upstream version, so atsecure searches the package changelogs in the tree (`usr/share/doc/libc6/changelog.Debian.gz` and friends, gzip handled) for `CVE-2026-136270` or `GLIBC-SA-2026-0033`, and lists every location it searched with its status: searched, absent, or unreadable.
 
-- Changelog searched, no mention, plus root setuid and locale: EXPOSED, with each precondition named as evidence.
-- No changelog to search, or an unreadable one: REVIEW. Unknown is reported as unknown, never upgraded to EXPOSED and never downgraded to CLEAR.
-- Changelog mentions the fix: patch evidence found, even though the version still reads 2.36.
+- Changelog searched, no mention, plus root setuid and locale: EXPOSED, with each precondition named as evidence. EXPOSED requires complete changelog evidence: at least one non-empty changelog actually searched, and no empty, unreadable or negated-mention changelog in the candidate set.
+- No changelog to search, an empty changelog, or an unreadable one: REVIEW. Unknown is reported as unknown, never upgraded to EXPOSED and never downgraded to CLEAR.
+- Changelog mentions the CVE or the advisory without saying the fix is not in: patch evidence found, even though the version still reads 2.36. A mention in a not-fixed context (for example "NOT fixed in this release, reverted" or "still vulnerable") is not patch evidence; it verdicts REVIEW because patch state is ambiguous.
+- dpkg records count only when the Status field says the package is installed. A stanza left behind by a removed package (`deinstall ok config-files`) is ignored as libc evidence and named as ignored in the receipt.
 
 The dangerous-variable registry (version 2026-12-31.1) follows the glibc UNSECURE_ENVVARS family, with OUTPUT_CHARSET as the CVE case, plus the LD_*, LC_* and MALLOC_* prefix families. Every entry carries its provenance and a sanitization status that is stated only where a source supports it; unknown stays "unknown".
+
+## How the environment audit works
+
+The audit reads the standard shapes of each surface, and anything it cannot read becomes a REVIEW finding instead of a silent skip:
+
+- sudoers (`etc/sudoers`, `etc/sudoers.d/*`, and `@include` / `@includedir` targets inside the root): `env_keep`, `env_check` and `env_reset` in plain and scoped Defaults (`Defaults:root`, `Defaults@host`, `Defaults!/usr/bin/su`, `Defaults>root`), line continuations, and SETENV tags. `env_delete` is honored: a variable on the final delete list is not inherited.
+- systemd root services: base units in `etc`, `run`, `usr/lib` and `lib` `systemd/system`, drop-ins in `<unit>.service.d/*.conf` and the generic `service.d/*.conf`, `Environment=`, `PassEnvironment=`, and the contents of referenced `EnvironmentFile=` files resolved inside the root. Only variable names are recorded, never values. A missing required EnvironmentFile, an unreadable one, or a relative/specifier path that cannot be resolved inside the root is REVIEW; a missing optional (`-` prefixed) file is not.
+- cron (`etc/crontab`, `etc/cron.d/*`, spool crontabs) and PAM (`etc/security/pam_env.conf`, `etc/environment`, and `envfile=` / `conffile=` targets referenced from `etc/pam.d/*`).
+- Any of these files existing but unreadable (for example a root-owned mode-600 sudoers file read as a non-root user), an unparseable file, or a directory the setuid walk cannot enter verdicts REVIEW. Symlinks are resolved with rootfs semantics: an absolute target is interpreted inside the root, never on the host, and a symlink to `/dev/null` is a masked or intentionally empty config.
 
 ## GitHub Action
 
@@ -108,7 +118,7 @@ Checked 2026-12-31. Sources are listed at the end of this README.
 | Matches packages against a CVE database | No, by design | Yes, core function | Partial (vulnerable package checks) | Publishes the fix |
 | Proves the fix landed in this rootfs (changelog evidence) | Yes | Indirectly, via fixed-version matching | No | No |
 | Inventories setuid/setgid surface | Yes | No | General file-permission tests; no setuid inventory receipt | No |
-| Audits env inheritance (sudo, systemd, cron) | Yes | No | Partial hardening checks | No |
+| Audits env inheritance (sudo incl. scoped Defaults and SETENV, systemd units, drop-ins and EnvironmentFile contents, cron, PAM) | Yes | No | Partial hardening checks | No |
 | CI gate verdict with receipt and SARIF | Yes | Yes | Report file, no gate receipt | No |
 | Works offline with no database | Yes | Database download, cacheable for air-gap | Yes | Web page |
 | Covers every CVE, SBOM, secrets, IaC | No | Yes | Broad host hardening | Per-distribution |
@@ -125,13 +135,14 @@ Checked 2026-12-31. Sources are listed at the end of this README.
 - A rootfs tree is a definition of a machine, not the machine. Running processes may still map an older libc after an on-disk update; restart or reboot, then re-check.
 - Changelog absence means unknown patch state, not exposure. Some images strip documentation; those trees verdict REVIEW until you supply better evidence.
 - A glibc version inside 2.2-2.44 is not proof of exploitability. The published research needed a local account, a reachable setuid program, translation data, and 2020-era conditions. atsecure reports preconditions, not exploitability.
-- musl systems are not affected by this glibc issue and verdict CLEAR on that axis, with the musl evidence shown.
+- musl systems are not affected by this glibc issue and verdict CLEAR on that axis, with the musl evidence shown. An empty or dangling musl loader file name with no package evidence does not prove musl and verdicts REVIEW. glibc below 2.2 is outside the affected range and is reported as an explicit finding, not a silent CLEAR; other issues in a glibc that old are not assessed.
+- A policy allowlist can suppress REVIEW findings only, with an owner, a rationale and a valid expiry, and suppressed findings stay listed in the receipt. It can never suppress a critical EXPOSED finding: an entry that matches one is reported and the verdict stands.
 - atsecure does not patch anything. Patch through your distribution, then use the receipt to prove it.
 - The setuid walk skips proc, sys and dev at the tree top, never follows symlinks, and caps visited entries (truncation is a REVIEW finding, never silent).
 
 ## Roadmap
 
-- Publish to the npm registry (name checked free on 2026-12-31; pending an owner token decision). Until then, install from source.
+- Publish to the npm registry in a future release (name checked free on 2026-12-31, not published and not reserved). Until then, install from source.
 - RPM changelog evidence for RHEL-family trees, alongside the current dpkg path.
 - File-capability inventory next to the setuid inventory.
 
