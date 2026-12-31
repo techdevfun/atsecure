@@ -105,8 +105,83 @@ const PREFIX_FAMILIES: Array<{ prefix: string; family: string; why: string }> = 
   { prefix: "MALLOC_", family: "allocator", why: "Allocator control variable family." },
 ];
 
+// sudoers lists can carry wildcard patterns ("LC_*", "OUTPUT_*").
+// A pattern is dangerous when it can match a registry variable or
+// any name in a dangerous prefix family: "OUTPUT_*" matches
+// OUTPUT_CHARSET, "LC_*" matches the whole LC_ family.
+function patternToRegExp(pattern: string): RegExp {
+  const source = pattern
+    .split("")
+    .map((ch) =>
+      ch === "*"
+        ? ".*"
+        : ch === "?"
+          ? "."
+          : ch.replace(/[.+^${}()|[\]\\]/g, "\\$&"),
+    )
+    .join("");
+  return new RegExp(`^${source}$`);
+}
+
+// Can this wildcard pattern match some name that starts with the
+// given prefix? Breadth-first over (pattern index, prefix position);
+// once the prefix is consumed, remaining literal characters only
+// need to be valid name characters and "*" can absorb the rest.
+function patternCanMatchPrefix(pattern: string, prefix: string): boolean {
+  const seen = new Set<string>();
+  const queue: Array<[number, number]> = [[0, 0]];
+  while (queue.length > 0) {
+    const [i, pos] = queue.shift() as [number, number];
+    const key = `${i}:${pos}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (i === pattern.length) {
+      if (pos === prefix.length) return true;
+      continue;
+    }
+    const ch = pattern[i] as string;
+    if (ch === "*") {
+      queue.push([i + 1, pos]);
+      if (pos < prefix.length) queue.push([i, pos + 1]);
+      else queue.push([i + 1, pos]);
+    } else if (ch === "?") {
+      queue.push([i + 1, Math.min(pos + 1, prefix.length)]);
+    } else if (pos < prefix.length) {
+      if (prefix[pos] === ch) queue.push([i + 1, pos + 1]);
+    } else if (/[A-Z0-9_]/.test(ch)) {
+      queue.push([i + 1, pos]);
+    }
+  }
+  return false;
+}
+
 export function lookupVariable(name: string): RegistryEntry | undefined {
   const upper = name.toUpperCase();
+  if (upper.includes("*") || upper.includes("?")) {
+    const regex = patternToRegExp(upper);
+    const matched = REGISTRY.find((entry) => regex.test(entry.name));
+    if (matched) {
+      return {
+        name: upper,
+        family: matched.family,
+        why: `Wildcard pattern can match ${matched.name}. ${matched.why}`,
+        sanitized: matched.sanitized,
+        source: matched.source,
+      };
+    }
+    for (const fam of PREFIX_FAMILIES) {
+      if (patternCanMatchPrefix(upper, fam.prefix)) {
+        return {
+          name: upper,
+          family: fam.family,
+          why: `Wildcard pattern can match the ${fam.prefix}* family. ${fam.why}`,
+          sanitized: "unknown",
+          source: `prefix family ${fam.prefix}* in registry ${REGISTRY_VERSION}`,
+        };
+      }
+    }
+    return undefined;
+  }
   const exact = REGISTRY.find((entry) => entry.name === upper);
   if (exact) return exact;
   for (const fam of PREFIX_FAMILIES) {

@@ -242,6 +242,45 @@ function lineIsNegated(line: string): boolean {
   return NEGATION_PATTERNS.some((pattern) => pattern.test(line));
 }
 
+// A new bullet, a version header, a maintainer footer or a blank
+// line ends the context of a changelog mention. Negation is judged
+// inside the mention's own bullet (or paragraph) only: a "reverted"
+// in an unrelated bullet must not turn a real fix mention into a
+// REVIEW, and a wrapped "still vulnerable" inside the same bullet
+// must still negate it.
+function isBulletStart(line: string): boolean {
+  return /^\s*[-*+]\s/.test(line) || /^\s*\d+[.)]\s/.test(line);
+}
+
+function isChangelogBoundary(line: string): boolean {
+  return (
+    line.trim() === "" ||
+    isBulletStart(line) ||
+    /^ -- /.test(line) ||
+    /^[A-Za-z0-9.+-]+ \([^)]*\)/.test(line)
+  );
+}
+
+function mentionContext(lines: string[], index: number): string {
+  let start = index;
+  while (start > 0 && !isBulletStart(lines[start] as string)) {
+    const previous = lines[start - 1] as string;
+    if (isBulletStart(previous)) {
+      start -= 1;
+      break;
+    }
+    if (isChangelogBoundary(previous)) break;
+    start -= 1;
+  }
+  let end = index;
+  while (end + 1 < lines.length) {
+    const next = lines[end + 1] as string;
+    if (isChangelogBoundary(next)) break;
+    end += 1;
+  }
+  return lines.slice(start, end + 1).join("\n");
+}
+
 export function searchChangelog(text: string): ChangelogSearch {
   const matchedTerms: string[] = [];
   const matchedLines: number[] = [];
@@ -251,10 +290,7 @@ export function searchChangelog(text: string): ChangelogSearch {
   lines.forEach((line, index) => {
     for (const term of PATCH_EVIDENCE_TERMS) {
       if (!line.includes(term)) continue;
-      // The mention line and its continuation line carry the context:
-      // "* CVE-2026-136270: not fixed in this release" and a wrapped
-      // "reverted" on the next line both negate the mention.
-      const context = `${line}\n${lines[index + 1] ?? ""}`;
+      const context = mentionContext(lines, index);
       if (lineIsNegated(context)) {
         if (!negatedTerms.includes(term)) negatedTerms.push(term);
         negatedLines.push(index + 1);
@@ -285,8 +321,11 @@ export interface SudoersDefaults {
   envKeep: string[];
   envDelete: string[];
   envCheck: string[];
-  // env_keep with env_delete honored: a variable on the final
-  // env_delete list is not inherited, even if env_keep lists it.
+  // The env_keep list as sudo applies it. env_delete does not
+  // subtract from it: with env_reset on (the default), sudo keeps a
+  // variable when env_keep or env_check allows it, and env_delete is
+  // only a blacklist for the env_reset-off case (which is its own
+  // REVIEW finding). See sudoers(5), "Command environment".
   effectiveEnvKeep: string[];
   envReset: boolean | null;
   // SETENV tags on user specs and a Defaults setenv flag: both let a
@@ -299,11 +338,51 @@ export interface SudoersDefaults {
   issues: ParseIssue[];
 }
 
-function splitVarList(value: string): string[] {
-  return unquote(value)
-    .split(/[\s,]+/)
-    .map((item) => item.trim())
-    .filter((item) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(item));
+// sudoers environment lists hold more than plain names: wildcard
+// patterns ("LC_*", "OUTPUT_*") and value patterns
+// ("OUTPUT_CHARSET=UTF-8") are standard syntax. None of them may be
+// dropped silently. A wildcard token is kept as written so the core
+// can match it against the dangerous-variable registry; a value
+// pattern contributes its variable name (never the value, which is
+// not recorded anywhere). A token in none of these shapes is a parse
+// issue, so the verdict is REVIEW instead of a silent CLEAR.
+const PLAIN_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const WILDCARD_NAME = /^[A-Za-z_*?][A-Za-z0-9_*?]*[*?][A-Za-z0-9_*?]*$/;
+
+function splitVarList(
+  value: string,
+  lineNo: number,
+  issues: ParseIssue[],
+): string[] {
+  const vars: string[] = [];
+  for (const rawToken of unquote(value).split(/[\s,]+/)) {
+    const token = unquote(rawToken.trim());
+    if (!token) continue;
+    if (PLAIN_NAME.test(token) || WILDCARD_NAME.test(token)) {
+      vars.push(token);
+      continue;
+    }
+    const eq = token.indexOf("=");
+    if (eq > 0) {
+      const name = token.slice(0, eq);
+      const patternValue = token.slice(eq + 1);
+      if (
+        (PLAIN_NAME.test(name) || WILDCARD_NAME.test(name)) &&
+        patternValue.length > 0
+      ) {
+        vars.push(name);
+        continue;
+      }
+    }
+    issues.push({
+      line: lineNo,
+      // Redact anything after "=": values are never printed.
+      message:
+        `unparseable sudoers environment variable token: ` +
+        `${token.split("=")[0]?.slice(0, 60)}${eq >= 0 ? "=..." : ""}`,
+    });
+  }
+  return vars;
 }
 
 function applyListOp(list: string[], op: "+" | "-" | "=", vars: string[]): void {
@@ -442,7 +521,7 @@ export function parseSudoers(text: string): SudoersDefaults {
       if (match) {
         const name = match[1] as string;
         const op = (match[2] as "+" | "-" | undefined) ?? "=";
-        const vars = splitVarList(match[3] as string);
+        const vars = splitVarList(match[3] as string, lineNo, out.issues);
         applyListOp(lists[name] as string[], op, vars);
         out.envOps.push({ kind: kinds[name] as SudoersEnvOp["kind"], op, vars });
         continue;
@@ -467,10 +546,12 @@ export function parseSudoers(text: string): SudoersDefaults {
       });
     }
   }
-  // Effective env_keep: the final env_keep list minus the final
-  // env_delete list. sudo checks env_delete after env_keep, so a
-  // variable on both lists is deleted, not inherited.
-  out.effectiveEnvKeep = out.envKeep.filter((name) => !out.envDelete.includes(name));
+  // Effective env_keep is the env_keep list itself. env_delete is
+  // not subtracted: with env_reset on (the default) it does not
+  // cancel env_keep or env_check, whatever the order or scope of
+  // the entries; it is only a blacklist when env_reset is off, and
+  // env_reset off is already a REVIEW finding on its own.
+  out.effectiveEnvKeep = [...out.envKeep];
   return out;
 }
 

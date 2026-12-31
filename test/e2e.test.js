@@ -304,15 +304,45 @@ test("check: sudoers line continuation and SETENV tag are REVIEW", (t) => {
   assert.match(setenvRun.stdout, /SUDO_SETENV_TAG/);
 });
 
-test("check: env_delete honored, env_reset off reported exactly once", (t) => {
-  const deleted = makeTree(t, {
-    changelog: CHANGELOG_CVE,
-    sudoers:
-      'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_delete += "OUTPUT_CHARSET"\n',
-  });
-  const deletedRun = run(["check", "--root", deleted.root, "--owners", deleted.owners]);
-  assert.equal(deletedRun.status, 0);
-  assert.match(deletedRun.stdout, /verdict: CLEAR/);
+test("check: env_delete does not cancel env_keep/env_check, env_reset off once", (t) => {
+  // Council round 2 HIGH: env_delete is only a blacklist when
+  // env_reset is off; with env_reset on or defaulted it must not
+  // turn a kept dangerous variable into a silent CLEAR, whatever
+  // the order, scope or file layout.
+  const cases = [
+    {
+      sudoers:
+        'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_delete += "OUTPUT_CHARSET"\n',
+    },
+    {
+      sudoers:
+        'Defaults env_reset\nDefaults env_keep += "OUTPUT_CHARSET"\n' +
+        'Defaults env_delete += "OUTPUT_CHARSET"\n',
+    },
+    {
+      sudoers:
+        'Defaults env_check += "OUTPUT_CHARSET"\nDefaults env_delete += "OUTPUT_CHARSET"\n',
+    },
+    {
+      sudoers:
+        'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+        'Defaults:alice env_delete += "OUTPUT_CHARSET"\n',
+    },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_delete += "OUTPUT_CHARSET"\n@includedir /etc/sudoers.d\n',
+        "etc/sudoers.d/zz": 'Defaults env_keep += "OUTPUT_CHARSET"\n',
+      },
+    },
+  ];
+  for (const fixture of cases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: REVIEW/);
+    assert.match(stdout, /SUDO_ENV_KEEP_DANGEROUS .* OUTPUT_CHARSET/);
+  }
 
   const resetOff = makeTree(t, {
     changelog: CHANGELOG_CVE,
@@ -321,6 +351,60 @@ test("check: env_delete honored, env_reset off reported exactly once", (t) => {
   const resetRun = run(["check", "--root", resetOff.root, "--owners", resetOff.owners]);
   assert.equal(resetRun.status, 1);
   assert.equal(resetRun.stdout.match(/SUDO_ENV_RESET_OFF/g).length, 1);
+});
+
+test("check: wildcard and value-pattern env_keep tokens are REVIEW, never dropped", (t) => {
+  for (const [line, variable] of [
+    ['Defaults env_keep += "LC_*"', "LC_\\*"],
+    ['Defaults env_keep += "OUTPUT_*"', "OUTPUT_\\*"],
+    ['Defaults env_keep += "OUTPUT_CHARSET=UTF-8"', "OUTPUT_CHARSET"],
+  ]) {
+    const { root, owners } = makeTree(t, {
+      changelog: CHANGELOG_CVE,
+      sudoers: line + "\n",
+    });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, line);
+    assert.match(stdout, /verdict: REVIEW/, line);
+    assert.match(stdout, new RegExp(`SUDO_ENV_KEEP_DANGEROUS .* ${variable}`), line);
+    assert.doesNotMatch(stdout, /no environment Defaults found/, line);
+    const inv = run(["inventory", "--root", root, "--owners", owners, "--json"]);
+    assert.equal(inv.status, 0, line);
+    assert.doesNotMatch(inv.stdout, /no environment Defaults found/, line);
+  }
+  // An unknown token shape is a parse issue REVIEW, not a silent drop.
+  const unknown = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    sudoers: 'Defaults env_keep += "NOT-A-VAR"\n',
+  });
+  const unknownRun = run(["check", "--root", unknown.root, "--owners", unknown.owners]);
+  assert.equal(unknownRun.status, 1);
+  assert.match(unknownRun.stdout, /PARSE_ERROR/);
+});
+
+test("check: dpkg/library glibc version conflict is REVIEW, not silent CLEAR", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    dpkg: "Package: libc6\nVersion: 2.45-1\nStatus: install ok installed\n\n",
+    files: { "usr/lib/x86_64-linux-gnu/libc-2.36.so": "synthetic fixture\n" },
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 1);
+  assert.match(stdout, /verdict: REVIEW/);
+  assert.match(stdout, /GLIBC_VERSION_CONFLICT/);
+  assert.match(stdout, /glibc 2\.36/);
+  assert.match(stdout, /glibc 2\.45/);
+});
+
+test("check: changelog negation in an unrelated bullet does not block CLEAR", (t) => {
+  const { root, owners } = makeTree(t, {
+    changelog:
+      "glibc (2.36-9+deb12u8)\n\n  * Fix CVE-2026-136270.\n" +
+      "  * Reverted an unrelated documentation change.\n",
+  });
+  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+  assert.equal(status, 0);
+  assert.match(stdout, /verdict: CLEAR/);
 });
 
 test("check: systemd drop-in Environment is REVIEW with the drop-in path", (t) => {

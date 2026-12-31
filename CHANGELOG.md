@@ -3,16 +3,21 @@
 ## Unreleased
 
 - Evidence-discipline hardening: scoped sudoers Defaults, line
-  continuations and SETENV tags are audited and env_delete is
-  honored; systemd drop-ins and EnvironmentFile contents are read
+  continuations and SETENV tags are audited; env_delete no longer
+  subtracts from env_keep/env_check (with env_reset on, the default,
+  those lists decide inheritance and env_delete is only a blacklist
+  for the env_reset-off case); wildcard and value-pattern sudoers
+  entries are matched instead of dropped; systemd drop-ins and
+  EnvironmentFile contents are read
   (names only); configuration that exists but cannot be read, and
   directories the setuid walk cannot enter, are REVIEW findings
   instead of silent skips; EXPOSED requires complete changelog
   evidence (a non-empty changelog searched, none empty, unreadable
-  or carrying a not-fixed mention); dpkg Status is respected; glibc
-  below the affected range and weak musl name-only evidence are
-  explicit findings; a policy allowlist can no longer suppress a
-  critical EXPOSED finding.
+  or carrying a not-fixed mention in its own bullet); dpkg Status
+  is respected and conflicting package/library glibc versions are a
+  REVIEW finding; glibc below the affected range and weak musl
+  name-only evidence are explicit findings; a policy allowlist can
+  no longer suppress a critical EXPOSED finding.
 
 ## 0.1.0 - 2026-12-31
 

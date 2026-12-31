@@ -204,6 +204,18 @@ test("changelog search: NOT fixed / reverted mention is not patch evidence", () 
   const fixed = searchChangelog("  * Fix CVE-2026-136270 (GLIBC-SA-2026-0033).\n");
   assert.equal(fixed.found, true);
   assert.equal(fixed.negatedTerms.length, 0);
+  // Negation in an unrelated bullet does not negate a fix mention;
+  // negation inside the mention's own bullet still does.
+  const unrelated = searchChangelog(
+    "  * Fix CVE-2026-136270.\n  * Reverted an unrelated documentation change.\n",
+  );
+  assert.equal(unrelated.found, true);
+  assert.equal(unrelated.negatedTerms.length, 0);
+  const sameBullet = searchChangelog(
+    "  * Reverted the earlier change; CVE-2026-136270 is\n    still vulnerable.\n",
+  );
+  assert.equal(sameBullet.found, false);
+  assert.equal(sameBullet.negatedTerms.length, 1);
 });
 
 test("sudoers: scoped Defaults (user, host, command, runas) are parsed", () => {
@@ -239,14 +251,55 @@ test("sudoers: SETENV tag and Defaults setenv are recorded, NOSETENV is not", ()
   assert.equal(flag.setenvDefault, true);
 });
 
-test("sudoers: env_delete is honored and env_check is recorded", () => {
-  const parsed = parseSudoers(
+test("sudoers: env_delete does not cancel env_keep or env_check", () => {
+  // sudoers(5): with env_reset on (the default), env_keep/env_check
+  // decide inheritance; env_delete is only a blacklist when
+  // env_reset is off. Order and scope do not change that.
+  for (const text of [
     'Defaults env_keep += "OUTPUT_CHARSET LD_PRELOAD"\n' +
       'Defaults env_delete += "OUTPUT_CHARSET"\n' +
       'Defaults env_check += "GCONV_PATH"\n',
+    'Defaults env_reset\nDefaults env_keep += "OUTPUT_CHARSET"\n' +
+      'Defaults env_delete += "OUTPUT_CHARSET"\n',
+    'Defaults env_delete += "OUTPUT_CHARSET"\n' +
+      'Defaults env_keep += "OUTPUT_CHARSET"\n',
+    'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+      'Defaults:alice env_delete += "OUTPUT_CHARSET"\n',
+  ]) {
+    const parsed = parseSudoers(text);
+    assert.ok(parsed.effectiveEnvKeep.includes("OUTPUT_CHARSET"), text);
+    assert.equal(parsed.issues.length, 0, text);
+  }
+  const check = parseSudoers(
+    'Defaults env_check += "OUTPUT_CHARSET"\n' +
+      'Defaults env_delete += "OUTPUT_CHARSET"\n',
   );
-  assert.deepEqual(parsed.effectiveEnvKeep, ["LD_PRELOAD"]);
-  assert.deepEqual(parsed.envCheck, ["GCONV_PATH"]);
+  assert.deepEqual(check.envCheck, ["OUTPUT_CHARSET"]);
+});
+
+test("sudoers: wildcard and value-pattern tokens are kept, unknown tokens are issues", () => {
+  const parsed = parseSudoers(
+    'Defaults env_keep += "LC_*"\n' +
+      'Defaults env_keep += "OUTPUT_*"\n' +
+      'Defaults env_keep += "OUTPUT_CHARSET=UTF-8"\n' +
+      'Defaults env_delete += "LD_*"\n',
+  );
+  assert.deepEqual(parsed.effectiveEnvKeep, ["LC_*", "OUTPUT_*", "OUTPUT_CHARSET"]);
+  assert.deepEqual(parsed.envDelete, ["LD_*"]);
+  assert.equal(parsed.issues.length, 0);
+  const unknown = parseSudoers('Defaults env_keep += "NOT-A-VAR"\n');
+  assert.deepEqual(unknown.effectiveEnvKeep, []);
+  assert.equal(unknown.issues.length, 1);
+  assert.match(unknown.issues[0].message, /unparseable sudoers environment variable token/);
+});
+
+test("registry: wildcard patterns match dangerous variables and families", () => {
+  assert.equal(lookupVariable("LC_*").family, "locale selection");
+  assert.match(lookupVariable("OUTPUT_*").why, /OUTPUT_CHARSET/);
+  assert.equal(lookupVariable("LD_*").family, "dynamic loader");
+  assert.equal(lookupVariable("MALLOC_*").family, "allocator");
+  assert.equal(lookupVariable("FOO_*"), undefined);
+  assert.equal(isDangerousVariable("LC_ALL"), true);
 });
 
 test("sudoers: include directives are recorded for the core to follow", () => {

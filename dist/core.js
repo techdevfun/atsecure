@@ -172,6 +172,16 @@ function inventoryLibc(root, inv) {
     let muslPackage = false;
     let muslFile = false;
     let muslNameOnly = false;
+    // Every distinct glibc version named by any evidence source, so a
+    // package/file disagreement is reported instead of one source
+    // silently winning.
+    const versionSources = new Map();
+    const noteVersion = (version, source) => {
+        const list = versionSources.get(version) ?? [];
+        if (!list.includes(source))
+            list.push(source);
+        versionSources.set(version, list);
+    };
     // dpkg package evidence. Only installed packages count; a stanza
     // left by a removed package is named as ignored, not used.
     const dpkgText = readConfigText(root, inv, "var/lib/dpkg/status", "dpkg status file");
@@ -190,8 +200,10 @@ function inventoryLibc(root, inv) {
         if (libc6) {
             const version = glibcVersionFromPackageVersion(libc6);
             evidence.push(`dpkg package libc6 version ${libc6} (var/lib/dpkg/status)`);
-            if (version)
+            if (version) {
                 glibcVersion = version;
+                noteVersion(version, `dpkg package libc6 version ${libc6}`);
+            }
         }
         if (parsed.packages.has("musl")) {
             muslPackage = true;
@@ -235,6 +247,7 @@ function inventoryLibc(root, inv) {
             const version = glibcVersionFromLibcName(name);
             if (version) {
                 evidence.push(`glibc library file ${dir}/${name}`);
+                noteVersion(version, `library file ${dir}/${name}`);
                 if (!glibcVersion)
                     glibcVersion = version;
             }
@@ -250,13 +263,21 @@ function inventoryLibc(root, inv) {
                     ? `glibc soname ${dir}/libc.so.6 -> ${target}`
                     : `glibc soname ${dir}/libc.so.6`);
                 const targetVersion = glibcVersionFromLibcName(path.basename(target));
-                if (targetVersion && !glibcVersion)
-                    glibcVersion = targetVersion;
+                if (targetVersion) {
+                    noteVersion(targetVersion, `soname ${dir}/libc.so.6 -> ${target}`);
+                    if (!glibcVersion)
+                        glibcVersion = targetVersion;
+                }
             }
         }
     }
+    const versionConflict = versionSources.size > 1
+        ? [...versionSources]
+            .sort(([a], [b]) => compareVersions(a, b))
+            .map(([version, sources]) => `glibc ${version}: ${sources.join(", ")}`)
+        : undefined;
     if (glibcVersion || evidence.some((line) => line.startsWith("glibc "))) {
-        inv.libc = { kind: "glibc", version: glibcVersion, evidence };
+        inv.libc = { kind: "glibc", version: glibcVersion, evidence, versionConflict };
     }
     else if (muslPackage || muslFile || muslNameOnly) {
         inv.libc = {
@@ -507,12 +528,17 @@ function inventorySudoers(root, inv) {
             }
         }
     }
-    // Apply the final-list model across files in read order:
-    // effective env_keep is the final keep list minus the final delete
-    // list; env_check variables are inherited when their values pass
-    // sudo's check, so dangerous ones are surface too.
+    // Apply the keep/check lists across files in read order.
+    // env_delete is deliberately not subtracted from either list:
+    // with env_reset on (the default), sudo keeps a variable when
+    // env_keep or env_check allows it, and env_delete is only a
+    // blacklist for the env_reset-off case, whatever the order or
+    // scope of the entries (sudoers(5), "Command environment").
+    // env_reset off is its own REVIEW finding, so no subtraction is
+    // needed to stay safe. env_check variables are inherited when
+    // their values pass sudo's check, so dangerous ones are surface
+    // too.
     const keepOrigin = new Map();
-    const deleteSet = new Set();
     const checkOrigin = new Map();
     const applyTo = (map, op, vars, candidate) => {
         if (op === "=")
@@ -533,20 +559,12 @@ function inventorySudoers(root, inv) {
                 applyTo(keepOrigin, op.op, op.vars, candidate);
             else if (op.kind === "check")
                 applyTo(checkOrigin, op.op, op.vars, candidate);
-            else {
-                if (op.op === "=")
-                    deleteSet.clear();
-                if (op.op === "-")
-                    for (const v of op.vars)
-                        deleteSet.delete(v);
-                else
-                    for (const v of op.vars)
-                        deleteSet.add(v);
-            }
+            // env_delete ops are recorded in the per-file detail below but
+            // never remove a kept or checked variable (see above).
         }
     }
-    const effectiveKeep = new Map([...keepOrigin].filter(([name]) => !deleteSet.has(name)));
-    const effectiveCheck = new Map([...checkOrigin].filter(([name]) => !deleteSet.has(name) && !effectiveKeep.has(name)));
+    const effectiveKeep = keepOrigin;
+    const effectiveCheck = new Map([...checkOrigin].filter(([name]) => !effectiveKeep.has(name)));
     for (const { candidate, parsed } of parsedFiles) {
         const keepVars = [...effectiveKeep]
             .filter(([, origin]) => origin === candidate)
@@ -570,6 +588,13 @@ function inventorySudoers(root, inv) {
         }
         if (parsed.setenvDefault)
             detailParts.push("Defaults setenv");
+        if (detailParts.length === 0 && (parsed.envOps.length > 0 || parsed.issues.length > 0)) {
+            // Environment Defaults exist in this file (for example a
+            // wildcard or value-pattern token, or a removal) even though
+            // no kept variable is attributed to it; say so instead of
+            // claiming there were none.
+            detailParts.push("environment Defaults present; no kept variables recorded from this file");
+        }
         inv.envSurface.push({
             kind: "sudoers",
             path: candidate,
@@ -992,6 +1017,16 @@ export function check(rootInput, options = {}) {
                     ],
                 });
             }
+            else if (inv.libc.versionConflict) {
+                // Conflicting version evidence blocks EXPOSED too: the
+                // claim needs one coherent version story.
+                findings.push({
+                    code: "GLIBC_PATCH_STATE_UNKNOWN",
+                    severity: "review",
+                    message: `glibc version evidence conflicts (${inv.libc.versionConflict.join("; ")}), so patch state is unknown (not proven exposed, not proven patched).`,
+                    evidence: inv.libc.evidence,
+                });
+            }
             else if (rootSetuid.length > 0 && inv.locale.present) {
                 findings.push({
                     code: "GLIBC_EXPOSED_CVE_2026_136270",
@@ -1064,6 +1099,14 @@ export function check(rootInput, options = {}) {
         });
     }
     if (inv.libc.kind === "glibc") {
+        if (inv.libc.versionConflict) {
+            findings.push({
+                code: "GLIBC_VERSION_CONFLICT",
+                severity: "review",
+                message: "glibc version evidence conflicts between sources, so no single version can be trusted for the patch-state verdict until the tree is made consistent.",
+                evidence: inv.libc.versionConflict,
+            });
+        }
         if (changelogUnreadable.length > 0) {
             findings.push({
                 code: "CHANGELOG_UNREADABLE",
