@@ -382,6 +382,97 @@ test("check: wildcard and value-pattern env_keep tokens are REVIEW, never droppe
   assert.match(unknownRun.stdout, /PARSE_ERROR/);
 });
 
+test("check: scoped env list removal, include position, value-pattern identity", (t) => {
+  // Council round 3 HIGH: a scoped "-=" or "=" only tightens its
+  // user/host/command/runas scope in sudo, so it must not clear a
+  // variable kept for everyone else; an included file applies at
+  // the @includedir position, not after the including file; and
+  // removing a value-pattern entry must not remove the plain name.
+  // Every case below is REVIEW exit 1, never a silent CLEAR.
+  const keep = 'Defaults env_keep += "OUTPUT_CHARSET"\n';
+  const reviewCases = [
+    { files: { "etc/sudoers": keep + 'Defaults:alice env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": keep + 'Defaults@myhost env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": keep + 'Defaults!/usr/bin/su env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": keep + 'Defaults>root env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": keep + 'Defaults:alice env_keep = "FOO"\n' } },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_check += "OUTPUT_CHARSET"\n' +
+          'Defaults:alice env_check -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz": 'Defaults:alice env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "@includedir /etc/sudoers.d\n" + keep,
+        "etc/sudoers.d/a": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    { files: { "etc/sudoers": keep + 'Defaults env_keep -= "OUTPUT_CHARSET=UTF-8"\n' } },
+    {
+      // No @includedir directive: sudo never reads the drop-in, so
+      // its removal must not clear the main file's kept variable.
+      files: {
+        "etc/sudoers": keep,
+        "etc/sudoers.d/a": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+  ];
+  for (const fixture of reviewCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: REVIEW/, JSON.stringify(fixture));
+    assert.match(stdout, /SUDO_ENV_KEEP_DANGEROUS .* OUTPUT_CHARSET/);
+  }
+
+  // The unscoped forms still remove and replace for everyone, an
+  // include removal with no later re-keep clears, and removing the
+  // exact value-pattern entry clears: no false REVIEW either.
+  const clearCases = [
+    { files: { "etc/sudoers": keep + 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": keep + 'Defaults env_keep = "FOO"\n' } },
+    {
+      files: {
+        "etc/sudoers": keep + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/a": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_keep += "OUTPUT_CHARSET=UTF-8"\n' +
+          'Defaults env_keep -= "OUTPUT_CHARSET=UTF-8"\n',
+      },
+    },
+  ];
+  for (const fixture of clearCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 0, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: CLEAR/, JSON.stringify(fixture));
+  }
+
+  // A scoped !env_reset later re-enabled in the same file is
+  // REVIEW for the occurrence itself, with no false parse error.
+  const reset = makeTree(t, {
+    changelog: CHANGELOG_CVE,
+    files: { "etc/sudoers": "Defaults:alice !env_reset\nDefaults env_reset\n" },
+  });
+  const resetRun = run(["check", "--root", reset.root, "--owners", reset.owners]);
+  assert.equal(resetRun.status, 1);
+  assert.match(resetRun.stdout, /verdict: REVIEW/);
+  assert.match(resetRun.stdout, /SUDO_ENV_RESET_OFF/);
+  assert.doesNotMatch(resetRun.stdout, /PARSE_ERROR/);
+});
+
 test("check: dpkg/library glibc version conflict is REVIEW, not silent CLEAR", (t) => {
   const { root, owners } = makeTree(t, {
     changelog: CHANGELOG_CVE,

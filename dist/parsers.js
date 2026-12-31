@@ -4,6 +4,7 @@
 // file whose environment inheritance it cannot judge. The same rule
 // applies in core.ts to files that exist but cannot be read at all:
 // they become REVIEW findings, never a silent skip.
+import { createHash } from "node:crypto";
 function unquote(value) {
     const trimmed = value.trim();
     if ((trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
@@ -273,19 +274,20 @@ export function searchChangelog(text) {
 // ("OUTPUT_CHARSET=UTF-8") are standard syntax. None of them may be
 // dropped silently. A wildcard token is kept as written so the core
 // can match it against the dangerous-variable registry; a value
-// pattern contributes its variable name (never the value, which is
-// not recorded anywhere). A token in none of these shapes is a parse
-// issue, so the verdict is REVIEW instead of a silent CLEAR.
+// pattern contributes its variable name plus an identity hashed from
+// the value (the value itself is not recorded anywhere). A token in
+// none of these shapes is a parse issue, so the verdict is REVIEW
+// instead of a silent CLEAR.
 const PLAIN_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WILDCARD_NAME = /^[A-Za-z_*?][A-Za-z0-9_*?]*[*?][A-Za-z0-9_*?]*$/;
 function splitVarList(value, lineNo, issues) {
-    const vars = [];
+    const entries = [];
     for (const rawToken of unquote(value).split(/[\s,]+/)) {
         const token = unquote(rawToken.trim());
         if (!token)
             continue;
         if (PLAIN_NAME.test(token) || WILDCARD_NAME.test(token)) {
-            vars.push(token);
+            entries.push({ name: token, identity: token });
             continue;
         }
         const eq = token.indexOf("=");
@@ -294,7 +296,8 @@ function splitVarList(value, lineNo, issues) {
             const patternValue = token.slice(eq + 1);
             if ((PLAIN_NAME.test(name) || WILDCARD_NAME.test(name)) &&
                 patternValue.length > 0) {
-                vars.push(name);
+                const digest = createHash("sha256").update(patternValue).digest("hex");
+                entries.push({ name, identity: `${name}=value:${digest}` });
                 continue;
             }
         }
@@ -305,24 +308,36 @@ function splitVarList(value, lineNo, issues) {
                 `${token.split("=")[0]?.slice(0, 60)}${eq >= 0 ? "=..." : ""}`,
         });
     }
-    return vars;
+    return entries;
 }
-function applyListOp(list, op, vars) {
+// Apply one list operation to the audited list. Scope is the trap:
+// sudo applies a scoped Defaults line only to its user, host,
+// command or runas list, so a scoped "-=" or "=" tightens that one
+// scope and leaves the variable kept for everyone else. The audit
+// therefore only lets an unscoped "-=" remove entries and an
+// unscoped "=" replace the list; a scoped "=" still records its
+// entries as kept (for that scope), and a scoped "-=" removes
+// nothing from the audited list. That is conservative: a scoped
+// removal that happens to cover the only scope keeping a variable
+// still verdicts REVIEW, never a silent CLEAR. Removal matches
+// entry identity, so a value-pattern entry and the plain name are
+// removed only by an entry of the same shape.
+function applyListOp(list, op, entries, scoped) {
     if (op === "-") {
-        for (const v of vars) {
-            const at = list.indexOf(v);
+        if (scoped)
+            return;
+        for (const entry of entries) {
+            const at = list.findIndex((held) => held.identity === entry.identity);
             if (at >= 0)
                 list.splice(at, 1);
         }
+        return;
     }
-    else if (op === "+") {
-        for (const v of vars)
-            if (!list.includes(v))
-                list.push(v);
-    }
-    else {
+    if (op === "=" && !scoped)
         list.length = 0;
-        list.push(...vars);
+    for (const entry of entries) {
+        if (!list.some((held) => held.identity === entry.identity))
+            list.push(entry);
     }
 }
 // A Defaults parameter list starts at the first environment parameter
@@ -337,17 +352,26 @@ export function parseSudoers(text) {
         envCheck: [],
         effectiveEnvKeep: [],
         envReset: null,
+        envResetOffSeen: false,
         setenvTags: [],
         setenvDefault: false,
         includes: [],
         envOps: [],
+        events: [],
         issues: [],
     };
+    // Entry-identity lists behind the display-name lists above; the
+    // names are filled in from these at the end of the parse.
     const lists = {
-        env_keep: out.envKeep,
-        env_delete: out.envDelete,
-        env_check: out.envCheck,
+        env_keep: [],
+        env_delete: [],
+        env_check: [],
     };
+    // Every env_reset/setenv flag occurrence counts as accounted
+    // input, including one that only toggles a flag back to a state
+    // it already had; counting final states instead would report a
+    // false parse error on a file that toggles a flag.
+    let flagOccurrences = 0;
     const kinds = {
         env_keep: "keep",
         env_delete: "delete",
@@ -362,10 +386,12 @@ export function parseSudoers(text) {
         // core.ts follows it inside the root or reports it unreadable.
         const includeMatch = trimmed.match(/^[#@](includedir|include)\s+(\S+)/);
         if (includeMatch) {
-            out.includes.push({
+            const include = {
                 path: includeMatch[2],
                 directory: includeMatch[1] === "includedir",
-            });
+            };
+            out.includes.push(include);
+            out.events.push({ type: "include", include });
             continue;
         }
         const line = raw.replace(/#.*$/, "").trim();
@@ -387,17 +413,21 @@ export function parseSudoers(text) {
             continue;
         }
         // Scoped Defaults: Defaults:user, Defaults@host,
-        // Defaults!/path/to/command, Defaults>runas. The scope does not
-        // change the audit: a scoped env_keep still carries the variable
-        // across the boundary for that user/host/command/runas.
+        // Defaults!/path/to/command, Defaults>runas. A scoped env_keep
+        // still carries the variable across the boundary for that
+        // user/host/command/runas, so additions are audited like plain
+        // ones; a scoped removal or replacement, though, only tightens
+        // that one scope and must not clear the list for everyone else
+        // (see applyListOp).
         const afterDefaults = line.replace(/^Defaults\b/, "");
         let rest;
         // The scope marker is attached directly to Defaults
         // (Defaults:root, Defaults!/usr/bin/su). A separated marker is a
         // parameter flag instead: Defaults !env_reset.
-        const scoped = afterDefaults.match(/^[:@!>]\s*(.*)$/);
-        if (scoped) {
-            const remainder = scoped[1];
+        const scopeMatch = afterDefaults.match(/^[:@!>]\s*(.*)$/);
+        const scoped = scopeMatch !== null;
+        if (scopeMatch) {
+            const remainder = scopeMatch[1];
             const paramAt = remainder.search(PARAM_START);
             rest = paramAt >= 0 ? remainder.slice(paramAt).trim() : "";
             if (!rest && /\benv_(keep|delete|check|reset)\b/.test(remainder)) {
@@ -413,8 +443,7 @@ export function parseSudoers(text) {
         }
         if (!rest)
             continue;
-        const accountedBefore = out.envOps.length + out.issues.length + (out.envReset === null ? 0 : 1) +
-            (out.setenvDefault ? 1 : 0);
+        const accountedBefore = out.envOps.length + out.issues.length + flagOccurrences;
         // Split on commas that are not inside quotes.
         const parts = [];
         let current = "";
@@ -437,26 +466,43 @@ export function parseSudoers(text) {
             if (!part)
                 continue;
             if (part === "env_reset") {
+                flagOccurrences++;
                 out.envReset = true;
                 continue;
             }
             if (part === "!env_reset") {
+                flagOccurrences++;
                 out.envReset = false;
+                // The occurrence is recorded even when scoped, and a later
+                // env_reset does not erase it: for that scope the caller
+                // environment was inherited by default.
+                out.envResetOffSeen = true;
                 continue;
             }
             if (part === "setenv") {
+                flagOccurrences++;
                 out.setenvDefault = true;
                 continue;
             }
-            if (part === "!setenv")
+            if (part === "!setenv") {
+                flagOccurrences++;
                 continue;
+            }
             const match = part.match(/^(env_keep|env_delete|env_check)\s*(\+|-)?=\s*(.+)$/);
             if (match) {
                 const name = match[1];
                 const op = match[2] ?? "=";
-                const vars = splitVarList(match[3], lineNo, out.issues);
-                applyListOp(lists[name], op, vars);
-                out.envOps.push({ kind: kinds[name], op, vars });
+                const entries = splitVarList(match[3], lineNo, out.issues);
+                applyListOp(lists[name], op, entries, scoped);
+                const envOp = {
+                    kind: kinds[name],
+                    op,
+                    vars: entries.map((entry) => entry.name),
+                    entries,
+                    scoped,
+                };
+                out.envOps.push(envOp);
+                out.events.push({ type: "op", op: envOp });
                 continue;
             }
             if (/^env_(keep|delete|check|reset)\b/.test(part)) {
@@ -469,8 +515,7 @@ export function parseSudoers(text) {
         // No silent skip: a Defaults line that mentions an environment
         // option but produced no operation, flag or issue is itself an
         // issue, because its inheritance cannot be judged.
-        const accountedAfter = out.envOps.length + out.issues.length + (out.envReset === null ? 0 : 1) +
-            (out.setenvDefault ? 1 : 0);
+        const accountedAfter = out.envOps.length + out.issues.length + flagOccurrences;
         if (/\benv_(keep|delete|check|reset)\b/.test(rest) && accountedAfter === accountedBefore) {
             out.issues.push({
                 line: lineNo,
@@ -478,6 +523,15 @@ export function parseSudoers(text) {
             });
         }
     }
+    // Display names from the entry-identity lists, deduplicated: a
+    // plain entry and a value-pattern entry of the same variable are
+    // two list entries but one name in the inventory.
+    const namesOf = (entries) => [
+        ...new Set(entries.map((entry) => entry.name)),
+    ];
+    out.envKeep = namesOf(lists.env_keep);
+    out.envDelete = namesOf(lists.env_delete);
+    out.envCheck = namesOf(lists.env_check);
     // Effective env_keep is the env_keep list itself. env_delete is
     // not subtracted: with env_reset on (the default) it does not
     // cancel env_keep or env_check, whatever the order or scope of

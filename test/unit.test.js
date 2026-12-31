@@ -310,6 +310,105 @@ test("sudoers: include directives are recorded for the core to follow", () => {
   ]);
 });
 
+test("sudoers: scoped removal or replacement never clears the global list", () => {
+  // A scoped "-=" or "=" only tightens its user/host/command/runas
+  // scope in sudo; the variable stays kept for everyone else, so
+  // the audited list must keep it. Only an unscoped "-=" or "="
+  // removes or replaces entries.
+  for (const scope of [":alice", "@myhost", "!/usr/bin/su", ">root"]) {
+    for (const op of ["-=", "="]) {
+      const parsed = parseSudoers(
+        'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+          `Defaults${scope} env_keep ${op} "${op === "=" ? "FOO" : "OUTPUT_CHARSET"}"\n`,
+      );
+      assert.ok(
+        parsed.effectiveEnvKeep.includes("OUTPUT_CHARSET"),
+        `${scope} ${op}`,
+      );
+      assert.equal(parsed.envOps[1].scoped, true, `${scope} ${op}`);
+      assert.equal(parsed.issues.length, 0, `${scope} ${op}`);
+    }
+  }
+  const check = parseSudoers(
+    'Defaults env_check += "OUTPUT_CHARSET"\n' +
+      'Defaults:alice env_check -= "OUTPUT_CHARSET"\n',
+  );
+  assert.deepEqual(check.envCheck, ["OUTPUT_CHARSET"]);
+  // Unscoped removal and replacement still work exactly as sudo
+  // applies them to everyone.
+  const removed = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_keep -= "OUTPUT_CHARSET"\n',
+  );
+  assert.deepEqual(removed.effectiveEnvKeep, []);
+  const replaced = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_keep = "FOO"\n',
+  );
+  assert.deepEqual(replaced.effectiveEnvKeep, ["FOO"]);
+  // A scoped replacement still records its own entries as kept.
+  const scopedSet = parseSudoers('Defaults:alice env_keep = "OUTPUT_CHARSET"\n');
+  assert.deepEqual(scopedSet.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+});
+
+test("sudoers: include position and value-pattern entry identity", () => {
+  // Events keep file order so the core can apply an included file
+  // at the directive's position, not after the whole file.
+  const ordered = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET"\n@includedir /etc/sudoers.d\n' +
+      'Defaults env_keep += "LD_PRELOAD"\n',
+  );
+  assert.deepEqual(
+    ordered.events.map((event) => event.type),
+    ["op", "include", "op"],
+  );
+  // A value-pattern entry is a distinct list entry from the plain
+  // name: removing one shape does not remove the other, and a
+  // different value does not remove the entry either. Removing the
+  // exact same value-pattern entry does.
+  const plainKept = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET=UTF-8"\n',
+  );
+  assert.deepEqual(plainKept.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+  const valueKept = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET=UTF-8"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+  );
+  assert.deepEqual(valueKept.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+  const otherValue = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET=UTF-8"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET=ISO-8859-1"\n',
+  );
+  assert.deepEqual(otherValue.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+  const sameValue = parseSudoers(
+    'Defaults env_keep += "OUTPUT_CHARSET=UTF-8"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET=UTF-8"\n',
+  );
+  assert.deepEqual(sameValue.effectiveEnvKeep, []);
+});
+
+test("sudoers: flag toggles are accounted and every !env_reset is recorded", () => {
+  // Toggling a flag back is valid input, not a parse error; and a
+  // !env_reset occurrence, scoped or not, stays recorded even when
+  // a later env_reset re-enables it, because for that scope the
+  // caller environment was inherited by default.
+  const scoped = parseSudoers("Defaults:alice !env_reset\nDefaults env_reset\n");
+  assert.equal(scoped.envReset, true);
+  assert.equal(scoped.envResetOffSeen, true);
+  assert.equal(scoped.issues.length, 0);
+  const toggled = parseSudoers(
+    "Defaults env_reset\nDefaults !env_reset\nDefaults env_reset\n",
+  );
+  assert.equal(toggled.envResetOffSeen, true);
+  assert.equal(toggled.issues.length, 0);
+  const setenv = parseSudoers("Defaults setenv\nDefaults !setenv\n");
+  assert.equal(setenv.setenvDefault, true);
+  assert.equal(setenv.issues.length, 0);
+  const plain = parseSudoers("Defaults !setenv\nDefaults env_reset\n");
+  assert.equal(plain.envResetOffSeen, false);
+  assert.equal(plain.setenvDefault, false);
+  assert.equal(plain.issues.length, 0);
+});
+
 test("systemd unit: Environment reset, PassEnvironment, optional EnvironmentFile", () => {
   const parsed = parseSystemdUnit(
     "[Service]\nEnvironment=LD_PRELOAD=/tmp/x.so\nEnvironment=\n" +

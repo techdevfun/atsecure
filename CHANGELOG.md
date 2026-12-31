@@ -17,7 +17,14 @@
   is respected and conflicting package/library glibc versions are a
   REVIEW finding; glibc below the affected range and weak musl
   name-only evidence are explicit findings; a policy allowlist can
-  no longer suppress a critical EXPOSED finding.
+  no longer suppress a critical EXPOSED finding; a scoped sudoers
+  env_keep/env_check removal or replacement no longer clears
+  entries kept for other scopes (only an unscoped removal or
+  replacement does), include directives apply at the position
+  where they appear, a value-pattern entry is distinct from the
+  plain name when entries are removed, and any !env_reset
+  occurrence is flagged even when env_reset is re-enabled later in
+  the same file, with no false parse error for flag toggles.
 
 ## 0.1.0 - 2026-12-31
 

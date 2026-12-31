@@ -31,6 +31,7 @@ import {
   searchChangelog,
   type ParseIssue,
   type SudoersDefaults,
+  type SudoersEnvOp,
   type SystemdUnit,
 } from "./parsers.js";
 import { lookupVariable, REGISTRY_VERSION } from "./registry.js";
@@ -569,93 +570,10 @@ function inventorySetuid(
 // --- environment inheritance surface ----------------------------------
 
 function inventorySudoers(root: string, inv: Inventory): void {
-  interface QueueItem {
-    candidate: string;
-    required: boolean;
-  }
-  const queue: QueueItem[] = [{ candidate: "etc/sudoers", required: false }];
-  for (const name of listDirInRoot(root, inv, "etc/sudoers.d", "sudoers.d directory")) {
-    queue.push({ candidate: `etc/sudoers.d/${name}`, required: true });
-  }
-  const visited = new Set<string>();
-  const parsedFiles: Array<{ candidate: string; parsed: SudoersDefaults }> = [];
-  while (queue.length > 0) {
-    const { candidate, required } = queue.shift() as QueueItem;
-    const normalized = path.posix.normalize(candidate);
-    if (visited.has(normalized)) continue;
-    visited.add(normalized);
-    if (!exists(path.join(root, normalized))) {
-      if (required) {
-        recordUnreadable(inv, normalized, "sudoers file (included but missing)");
-      }
-      continue;
-    }
-    const text = readConfigText(root, inv, normalized, "sudoers file");
-    if (text === undefined) continue;
-    const parsed = parseSudoers(text);
-    if (parsed.issues.length > 0) {
-      inv.parseIssues.push({ path: normalized, issues: parsed.issues });
-    }
-    parsedFiles.push({ candidate: normalized, parsed });
-    // Follow include directives inside the root. An include that
-    // points outside the root or at a missing file is unreadable
-    // surface, not a silent skip.
-    for (const include of parsed.includes) {
-      const target = include.path;
-      if (/[*?[]/.test(target)) {
-        const dirPart = path.posix.dirname(target.replace(/^\//, ""));
-        const basePattern = path.posix.basename(target);
-        const regex = new RegExp(
-          "^" +
-            basePattern
-              .split("")
-              .map((ch) =>
-                ch === "*" ? ".*" : ch === "?" ? "." : ch.replace(/[.+^${}()|\\]/g, "\\$&"),
-              )
-              .join("") +
-            "$",
-        );
-        const matches = listDirInRoot(root, inv, dirPart, "sudoers include directory").filter(
-          (name) => regex.test(name),
-        );
-        if (matches.length === 0) {
-          inv.parseIssues.push({
-            path: normalized,
-            issues: [
-              {
-                line: 0,
-                message: `sudoers include pattern matches nothing in the root: ${target}`,
-              },
-            ],
-          });
-        }
-        for (const name of matches) {
-          queue.push({ candidate: `${dirPart}/${name}`, required: true });
-        }
-        continue;
-      }
-      const relTarget = target.startsWith("/")
-        ? path.posix.normalize(target.slice(1))
-        : path.posix.normalize(path.posix.join(path.posix.dirname(normalized), target));
-      if (relTarget.startsWith("../") || relTarget === "..") {
-        recordUnreadable(inv, normalized, `sudoers include outside the root: ${target}`);
-        continue;
-      }
-      if (include.directory) {
-        if (!exists(path.join(root, relTarget))) {
-          recordUnreadable(inv, relTarget, "sudoers included directory (missing)");
-          continue;
-        }
-        for (const name of listDirInRoot(root, inv, relTarget, "sudoers included directory")) {
-          queue.push({ candidate: `${relTarget}/${name}`, required: true });
-        }
-      } else {
-        queue.push({ candidate: relTarget, required: true });
-      }
-    }
-  }
-
-  // Apply the keep/check lists across files in read order.
+  // The audited keep/check lists, keyed by entry identity (a plain
+  // name, a wildcard pattern and a value pattern are distinct list
+  // entries; removing one shape must not remove another). Each
+  // entry remembers the file that added it for the inventory.
   // env_delete is deliberately not subtracted from either list:
   // with env_reset on (the default), sudo keeps a variable when
   // env_keep or env_check allows it, and env_delete is only a
@@ -665,43 +583,218 @@ function inventorySudoers(root: string, inv: Inventory): void {
   // needed to stay safe. env_check variables are inherited when
   // their values pass sudo's check, so dangerous ones are surface
   // too.
-  const keepOrigin = new Map<string, string>();
-  const checkOrigin = new Map<string, string>();
-  const applyTo = (
-    map: Map<string, string>,
-    op: "+" | "-" | "=",
-    vars: string[],
-    candidate: string,
-  ): void => {
-    if (op === "=") map.clear();
-    if (op === "-") {
-      for (const v of vars) map.delete(v);
-    } else {
-      for (const v of vars) if (!map.has(v)) map.set(v, candidate);
+  interface HeldEntry {
+    name: string;
+    origin: string;
+  }
+  const keepHeld = new Map<string, HeldEntry>();
+  const checkHeld = new Map<string, HeldEntry>();
+  // Set while applying sudoers.d files no include directive
+  // reached: sudo would not read them at all, so their kept
+  // variables are audited conservatively but their removals and
+  // replacements must not clear entries from files sudo does read.
+  let conservativeRemovals = false;
+  const applyOp = (op: SudoersEnvOp, candidate: string): void => {
+    if (op.kind === "delete") {
+      // Recorded in the per-file detail below, never removes a
+      // kept or checked variable (see above).
+      return;
+    }
+    const held = op.kind === "keep" ? keepHeld : checkHeld;
+    const scoped = op.scoped || conservativeRemovals;
+    if (op.op === "-") {
+      // A scoped removal (Defaults:alice env_keep -= ...) only
+      // tightens that one user/host/command/runas scope in sudo;
+      // the variable stays kept for everyone else, so it removes
+      // nothing from the audited list. Only an unscoped removal
+      // removes entries, and only entries of the same identity.
+      if (scoped) return;
+      for (const entry of op.entries) held.delete(entry.identity);
+      return;
+    }
+    // A scoped replacement likewise only replaces the list for its
+    // scope: its entries count as kept, but entries kept for other
+    // scopes stay. Only an unscoped "=" replaces the whole list.
+    if (op.op === "=" && !scoped) held.clear();
+    for (const entry of op.entries) {
+      if (!held.has(entry.identity)) {
+        held.set(entry.identity, { name: entry.name, origin: candidate });
+      }
     }
   };
-  for (const { candidate, parsed } of parsedFiles) {
-    for (const op of parsed.envOps) {
-      if (op.kind === "keep") applyTo(keepOrigin, op.op, op.vars, candidate);
-      else if (op.kind === "check") applyTo(checkOrigin, op.op, op.vars, candidate);
-      // env_delete ops are recorded in the per-file detail below but
-      // never remove a kept or checked variable (see above).
+
+  // Files are applied in sudo's order: an included file takes
+  // effect at the position of its @include/@includedir line inside
+  // the including file, not after the whole including file. A file
+  // included again at a second position is applied again there,
+  // the way sudo re-reads it; a file that includes itself, directly
+  // or through a chain, is a cycle sudo would reject, so it is a
+  // parse issue (REVIEW), never a silent skip or a hang.
+  const parsedFiles: Array<{ candidate: string; parsed: SudoersDefaults }> = [];
+  const parseCache = new Map<string, SudoersDefaults | undefined>();
+  const enteredFiles = new Set<string>();
+  const reportedProblems = new Set<string>();
+  let expansions = 0;
+  const MAX_EXPANSIONS = 1000;
+
+  const loadFile = (candidate: string, required: boolean): SudoersDefaults | undefined => {
+    if (parseCache.has(candidate)) return parseCache.get(candidate);
+    let parsed: SudoersDefaults | undefined;
+    if (!exists(path.join(root, candidate))) {
+      if (required) {
+        recordUnreadable(inv, candidate, "sudoers file (included but missing)");
+      }
+    } else {
+      const text = readConfigText(root, inv, candidate, "sudoers file");
+      if (text !== undefined) {
+        parsed = parseSudoers(text);
+        if (parsed.issues.length > 0) {
+          inv.parseIssues.push({ path: candidate, issues: parsed.issues });
+        }
+        parsedFiles.push({ candidate, parsed });
+      }
+    }
+    parseCache.set(candidate, parsed);
+    return parsed;
+  };
+
+  const reportProblem = (key: string, candidate: string, message: string): void => {
+    if (reportedProblems.has(key)) return;
+    reportedProblems.add(key);
+    inv.parseIssues.push({ path: candidate, issues: [{ line: 0, message }] });
+  };
+
+  const processFile = (candidate: string, required: boolean, stack: string[]): void => {
+    const normalized = path.posix.normalize(candidate);
+    if (stack.includes(normalized)) {
+      reportProblem(
+        `cycle:${normalized}`,
+        normalized,
+        `sudoers include cycle reaches ${normalized} again; the effective environment list cannot be judged from this tree`,
+      );
+      return;
+    }
+    expansions++;
+    if (expansions > MAX_EXPANSIONS) {
+      reportProblem(
+        "expansion-limit",
+        normalized,
+        "sudoers include expansion limit reached; the effective environment list cannot be judged from this tree",
+      );
+      return;
+    }
+    enteredFiles.add(normalized);
+    const parsed = loadFile(normalized, required);
+    if (parsed === undefined) return;
+    stack.push(normalized);
+    for (const event of parsed.events) {
+      if (event.type === "op") applyOp(event.op, normalized);
+      else expandInclude(event.include, normalized, stack);
+    }
+    stack.pop();
+  };
+
+  // Follow one include directive inside the root, at its position.
+  // An include that points outside the root or at a missing file
+  // is unreadable surface, not a silent skip.
+  const expandInclude = (
+    include: { path: string; directory: boolean },
+    fromCandidate: string,
+    stack: string[],
+  ): void => {
+    const target = include.path;
+    if (/[*?[]/.test(target)) {
+      const dirPart = path.posix.dirname(target.replace(/^\//, ""));
+      const basePattern = path.posix.basename(target);
+      const regex = new RegExp(
+        "^" +
+          basePattern
+            .split("")
+            .map((ch) =>
+              ch === "*" ? ".*" : ch === "?" ? "." : ch.replace(/[.+^${}()|\\]/g, "\\$&"),
+            )
+            .join("") +
+          "$",
+      );
+      const matches = listDirInRoot(root, inv, dirPart, "sudoers include directory").filter(
+        (name) => regex.test(name),
+      );
+      if (matches.length === 0) {
+        reportProblem(
+          `nomatch:${fromCandidate}:${target}`,
+          fromCandidate,
+          `sudoers include pattern matches nothing in the root: ${target}`,
+        );
+      }
+      for (const name of matches) {
+        processFile(`${dirPart}/${name}`, true, stack);
+      }
+      return;
+    }
+    const relTarget = target.startsWith("/")
+      ? path.posix.normalize(target.slice(1))
+      : path.posix.normalize(path.posix.join(path.posix.dirname(fromCandidate), target));
+    if (relTarget.startsWith("../") || relTarget === "..") {
+      recordUnreadable(inv, fromCandidate, `sudoers include outside the root: ${target}`);
+      return;
+    }
+    if (include.directory) {
+      if (!exists(path.join(root, relTarget))) {
+        recordUnreadable(inv, relTarget, "sudoers included directory (missing)");
+        return;
+      }
+      for (const name of listDirInRoot(root, inv, relTarget, "sudoers included directory")) {
+        processFile(`${relTarget}/${name}`, true, stack);
+      }
+    } else {
+      processFile(relTarget, true, stack);
+    }
+  };
+
+  processFile("etc/sudoers", false, []);
+  // sudoers.d files the main file never included are still audited
+  // after it: distribution trees carry the directive, but a tree
+  // without one must not hide a kept variable in a drop-in. Files
+  // reached through an include were already applied at the
+  // directive's position and are not applied again here. Because
+  // sudo would not read an unincluded drop-in at all, its removals
+  // and replacements are conservative: they never clear entries
+  // from files sudo does read.
+  for (const name of listDirInRoot(root, inv, "etc/sudoers.d", "sudoers.d directory")) {
+    const candidate = `etc/sudoers.d/${name}`;
+    if (!enteredFiles.has(candidate)) {
+      conservativeRemovals = true;
+      processFile(candidate, true, []);
+      conservativeRemovals = false;
     }
   }
-  const effectiveKeep = keepOrigin;
-  const effectiveCheck = new Map(
-    [...checkOrigin].filter(([name]) => !effectiveKeep.has(name)),
-  );
 
+  const keepNames = new Set([...keepHeld.values()].map((held) => held.name));
   for (const { candidate, parsed } of parsedFiles) {
-    const keepVars = [...effectiveKeep]
-      .filter(([, origin]) => origin === candidate)
-      .map(([name]) => name);
-    const checkVars = [...effectiveCheck]
-      .filter(([, origin]) => origin === candidate)
-      .map(([name]) => name);
+    const keepVars = [
+      ...new Set(
+        [...keepHeld.values()]
+          .filter((held) => held.origin === candidate)
+          .map((held) => held.name),
+      ),
+    ];
+    const checkVars = [
+      ...new Set(
+        [...checkHeld.values()]
+          .filter((held) => held.origin === candidate && !keepNames.has(held.name))
+          .map((held) => held.name),
+      ),
+    ];
     const detailParts: string[] = [];
-    if (parsed.envReset !== null) {
+    if (parsed.envResetOffSeen) {
+      // Any !env_reset occurrence counts, scoped or not, even when
+      // a later env_reset re-enables it in the same file.
+      detailParts.push(
+        parsed.envReset === true
+          ? "env_reset off (!env_reset present, later re-enabled in this file)"
+          : "env_reset off (!env_reset present)",
+      );
+    } else if (parsed.envReset !== null) {
       detailParts.push(`env_reset ${parsed.envReset ? "on" : "off"}`);
     }
     if (keepVars.length > 0) detailParts.push(`env_keep: ${keepVars.join(", ")}`);
@@ -715,22 +808,24 @@ function inventorySudoers(root: string, inv: Inventory): void {
     if (parsed.setenvDefault) detailParts.push("Defaults setenv");
     if (detailParts.length === 0 && (parsed.envOps.length > 0 || parsed.issues.length > 0)) {
       // Environment Defaults exist in this file (for example a
-      // wildcard or value-pattern token, or a removal) even though
-      // no kept variable is attributed to it; say so instead of
-      // claiming there were none.
+      // wildcard or value-pattern token, a scoped removal, or a
+      // token error) even though no kept variable is attributed to
+      // it; say so instead of claiming there were none.
       detailParts.push("environment Defaults present; no kept variables recorded from this file");
+    }
+    if (detailParts.length === 0 && parsed.includes.length > 0) {
+      detailParts.push("include directive followed; no environment Defaults in this file");
     }
     inv.envSurface.push({
       kind: "sudoers",
       path: candidate,
       detail: detailParts.join("; ") || "no environment Defaults found",
       variables: [...keepVars, ...checkVars],
-      envResetOff: parsed.envReset === false,
+      envResetOff: parsed.envResetOffSeen,
       setenv: parsed.setenvTags.length > 0 || parsed.setenvDefault,
     });
   }
 }
-
 const SYSTEMD_DIRS = [
   "lib/systemd/system",
   "usr/lib/systemd/system",
