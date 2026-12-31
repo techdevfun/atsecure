@@ -589,11 +589,30 @@ function inventorySudoers(root: string, inv: Inventory): void {
   }
   const keepHeld = new Map<string, HeldEntry>();
   const checkHeld = new Map<string, HeldEntry>();
-  // Set while applying sudoers.d files no include directive
-  // reached: sudo would not read them at all, so their kept
-  // variables are audited conservatively but their removals and
-  // replacements must not clear entries from files sudo does read.
-  let conservativeRemovals = false;
+  // Raised while applying files sudo would not read at all: a
+  // sudoers.d drop-in no include directive reached, and a file in
+  // an @includedir listing whose name contains a "." or ends in
+  // "~" (sudo skips such names in a directory listing to avoid
+  // package-manager and editor temporary/backup files; see
+  // sudoers(5), "Including other files from within sudoers"). The
+  // skip rule is about the directory listing only: a file named
+  // explicitly by @include is read by sudo even when its name
+  // contains a dot (the man page example is @include
+  // /etc/sudoers.local), so explicit includes are not raised. A
+  // depth counter, not a flag, so a file sudo skips that itself
+  // contains an include directive keeps everything reached only
+  // through it conservative too, and returning to a file sudo
+  // does read restores normal removals. Kept variables in such
+  // files are still audited conservatively, but their removals
+  // and replacements must not clear entries from files sudo does
+  // read: a removal in a file sudo never opens cannot tighten
+  // anything.
+  let conservativeDepth = 0;
+  // Files reached through a directory listing under a name sudo
+  // skips, for the inventory note below.
+  const skippedNameFiles = new Set<string>();
+  const sudoSkipsListingName = (name: string): boolean =>
+    name.includes(".") || name.endsWith("~");
   const applyOp = (op: SudoersEnvOp, candidate: string): void => {
     if (op.kind === "delete") {
       // Recorded in the per-file detail below, never removes a
@@ -601,7 +620,7 @@ function inventorySudoers(root: string, inv: Inventory): void {
       return;
     }
     const held = op.kind === "keep" ? keepHeld : checkHeld;
-    const scoped = op.scoped || conservativeRemovals;
+    const scoped = op.scoped || conservativeDepth > 0;
     if (op.op === "-") {
       // A scoped removal (Defaults:alice env_keep -= ...) only
       // tightens that one user/host/command/runas scope in sudo;
@@ -727,7 +746,16 @@ function inventorySudoers(root: string, inv: Inventory): void {
         );
       }
       for (const name of matches) {
-        processFile(`${dirPart}/${name}`, true, stack);
+        // A pattern match is a directory listing too, so the
+        // @includedir name rule applies to it the same way.
+        if (sudoSkipsListingName(name)) {
+          skippedNameFiles.add(path.posix.normalize(`${dirPart}/${name}`));
+          conservativeDepth++;
+          processFile(`${dirPart}/${name}`, true, stack);
+          conservativeDepth--;
+        } else {
+          processFile(`${dirPart}/${name}`, true, stack);
+        }
       }
       return;
     }
@@ -744,7 +772,22 @@ function inventorySudoers(root: string, inv: Inventory): void {
         return;
       }
       for (const name of listDirInRoot(root, inv, relTarget, "sudoers included directory")) {
-        processFile(`${relTarget}/${name}`, true, stack);
+        // sudo reads an @includedir directory in lexical order
+        // but skips names containing "." or ending in "~". Such a
+        // file is still audited for kept variables, but its
+        // removals and replacements never clear entries, because
+        // sudo never opens it (see conservativeDepth above). The
+        // rule is on the file name in the listing, not on the
+        // directory path: @includedir /etc/sudoers.extra.d still
+        // reads a file named "a" inside it.
+        if (sudoSkipsListingName(name)) {
+          skippedNameFiles.add(path.posix.normalize(`${relTarget}/${name}`));
+          conservativeDepth++;
+          processFile(`${relTarget}/${name}`, true, stack);
+          conservativeDepth--;
+        } else {
+          processFile(`${relTarget}/${name}`, true, stack);
+        }
       }
     } else {
       processFile(relTarget, true, stack);
@@ -763,9 +806,9 @@ function inventorySudoers(root: string, inv: Inventory): void {
   for (const name of listDirInRoot(root, inv, "etc/sudoers.d", "sudoers.d directory")) {
     const candidate = `etc/sudoers.d/${name}`;
     if (!enteredFiles.has(candidate)) {
-      conservativeRemovals = true;
+      conservativeDepth++;
       processFile(candidate, true, []);
-      conservativeRemovals = false;
+      conservativeDepth--;
     }
   }
 
@@ -806,6 +849,12 @@ function inventorySudoers(root: string, inv: Inventory): void {
       detailParts.push(`SETENV tag: ${parsed.setenvTags.join(" | ")}`);
     }
     if (parsed.setenvDefault) detailParts.push("Defaults setenv");
+    if (skippedNameFiles.has(candidate)) {
+      detailParts.push(
+        "name skipped by sudo in an @includedir listing (contains '.' or ends '~'); " +
+          "kept variables audited conservatively, removals from that listing do not clear entries",
+      );
+    }
     if (detailParts.length === 0 && (parsed.envOps.length > 0 || parsed.issues.length > 0)) {
       // Environment Defaults exist in this file (for example a
       // wildcard or value-pattern token, a scoped removal, or a

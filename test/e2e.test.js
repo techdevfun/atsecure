@@ -473,6 +473,126 @@ test("check: scoped env list removal, include position, value-pattern identity",
   assert.doesNotMatch(resetRun.stdout, /PARSE_ERROR/);
 });
 
+test("check: @includedir name rule, removals in skipped files never clear", (t) => {
+  // Council round 4 HIGH: sudo skips files in an @includedir
+  // listing whose name contains "." or ends in "~" (sudoers(5)),
+  // so a removal or replacement in such a file tightens nothing
+  // in sudo and must not clear a variable kept for everyone. The
+  // file is still audited conservatively for kept variables, the
+  // same direction as an unincluded drop-in. Every case below is
+  // REVIEW exit 1, never a silent CLEAR.
+  const keep = 'Defaults env_keep += "OUTPUT_CHARSET"\n';
+  const check = 'Defaults env_check += "OUTPUT_CHARSET"\n';
+  const includedir = keep + "@includedir /etc/sudoers.d\n";
+  const reviewCases = [
+    // The four council probes: .bak, .conf, dotfile, trailing ~.
+    { files: { "etc/sudoers": includedir, "etc/sudoers.d/zz.bak": 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": includedir, "etc/sudoers.d/10-hardening.conf": 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": includedir, "etc/sudoers.d/.hidden": 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": includedir, "etc/sudoers.d/remove~": 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    // Replacement "=" in a skipped file, env_keep and env_check.
+    { files: { "etc/sudoers": includedir, "etc/sudoers.d/10-hardening.conf": 'Defaults env_keep = "FOO"\n' } },
+    {
+      files: {
+        "etc/sudoers": check + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz.bak": 'Defaults env_check -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": check + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/remove~": 'Defaults env_check = "FOO"\n',
+      },
+    },
+    // Any included directory, not only etc/sudoers.d, and the
+    // legacy #includedir spelling.
+    {
+      files: {
+        "etc/sudoers": keep + "@includedir /etc/extra.d\n",
+        "etc/extra.d/zz.bak": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "#includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz.bak": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    // Kept variables in a skipped-name file are still audited
+    // conservatively: keep in a dotfile or .bak file is REVIEW.
+    {
+      files: {
+        "etc/sudoers": "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/.hidden": keep,
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz.bak": keep,
+      },
+    },
+  ];
+  for (const fixture of reviewCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: REVIEW/, JSON.stringify(fixture));
+    assert.match(stdout, /SUDO_ENV_KEEP_DANGEROUS .* OUTPUT_CHARSET/, JSON.stringify(fixture));
+  }
+
+  // Counter-cases stay CLEAR: a valid listing name (no dot, no
+  // trailing ~) removes and replaces for everyone; the rule is on
+  // the file name, not the directory path; and a file named
+  // explicitly by @include is read by sudo even with a dot in its
+  // name (sudoers(5) example: @include /etc/sudoers.local), so
+  // its removal clears too. No false REVIEW either.
+  const clearCases = [
+    {
+      files: {
+        "etc/sudoers": includedir,
+        "etc/sudoers.d/zz_remove": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": includedir,
+        "etc/sudoers.d/a": 'Defaults env_keep = "FOO"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": check + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/a": 'Defaults env_check -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "@includedir /etc/sudoers.extra.d\n",
+        "etc/sudoers.extra.d/a": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "@include /etc/sudoers.local\n",
+        "etc/sudoers.local": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": keep + "@include /etc/sudoers.d/zz.bak\n",
+        "etc/sudoers.d/zz.bak": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+  ];
+  for (const fixture of clearCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 0, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: CLEAR/, JSON.stringify(fixture));
+  }
+});
+
 test("check: dpkg/library glibc version conflict is REVIEW, not silent CLEAR", (t) => {
   const { root, owners } = makeTree(t, {
     changelog: CHANGELOG_CVE,

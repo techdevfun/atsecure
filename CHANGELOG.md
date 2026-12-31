@@ -24,7 +24,12 @@
   where they appear, a value-pattern entry is distinct from the
   plain name when entries are removed, and any !env_reset
   occurrence is flagged even when env_reset is re-enabled later in
-  the same file, with no false parse error for flag toggles.
+  the same file, with no false parse error for flag toggles; and a
+  removal or replacement in an @includedir file whose name sudo
+  skips (contains "." or ends in "~", per sudoers(5)) no longer
+  clears env_keep/env_check entries, while kept variables in such
+  a file are still audited conservatively and an explicitly
+  @include-d dotted file still removes normally.
 
 ## 0.1.0 - 2026-12-31
 
