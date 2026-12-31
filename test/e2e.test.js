@@ -579,14 +579,15 @@ test("check: unreadable directory in the setuid walk is REVIEW", (t) => {
   });
   const hidden = path.join(root, "opt", "hidden");
   fs.chmodSync(hidden, 0o000);
-  t.after(() => {
-    try {
-      fs.chmodSync(hidden, 0o755);
-    } catch {
-      // best effort cleanup
-    }
-  });
-  const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
-  assert.equal(status, 1);
-  assert.match(stdout, /WALK_UNREADABLE_PATHS/);
+  let result;
+  try {
+    result = run(["check", "--root", root, "--owners", owners]);
+  } finally {
+    // Restore permissions synchronously: the makeTree cleanup hook
+    // runs before any later-registered hook and cannot remove a
+    // mode-000 directory tree as a non-root user.
+    fs.chmodSync(hidden, 0o755);
+  }
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /WALK_UNREADABLE_PATHS/);
 });
