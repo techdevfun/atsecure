@@ -313,8 +313,9 @@ test("sudoers: include directives are recorded for the core to follow", () => {
 test("sudoers: scoped removal or replacement never clears the global list", () => {
   // A scoped "-=" or "=" only tightens its user/host/command/runas
   // scope in sudo; the variable stays kept for everyone else, so
-  // the audited list must keep it. Only an unscoped "-=" or "="
-  // removes or replaces entries.
+  // the audited list must keep it. An unscoped "-=" or "=" removes
+  // or replaces generic entries (command-scoped entries are the
+  // exception, covered by the second-pass test below).
   for (const scope of [":alice", "@myhost", "!/usr/bin/su", ">root"]) {
     for (const op of ["-=", "="]) {
       const parsed = parseSudoers(
@@ -347,6 +348,66 @@ test("sudoers: scoped removal or replacement never clears the global list", () =
   // A scoped replacement still records its own entries as kept.
   const scopedSet = parseSudoers('Defaults:alice env_keep = "OUTPUT_CHARSET"\n');
   assert.deepEqual(scopedSet.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+});
+
+test("sudoers: command Defaults second pass survives unscoped removal", () => {
+  // sudo applies generic, host, user and runas Defaults in file
+  // order first, then command Defaults (Defaults!/path) in a
+  // second pass once the command is known (sudoers(5)). An entry
+  // added by a command line is therefore still kept for that
+  // command even when an unscoped "-=" or "=" later in the file
+  // removes or replaces the generic list. The other scopes have
+  // no second pass, so an unscoped removal after them clears.
+  const cmdKeep = 'Defaults!/usr/bin/su env_keep += "OUTPUT_CHARSET"\n';
+  for (const tail of [
+    'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+    'Defaults env_keep = ""\n',
+    'Defaults env_keep = "FOO"\n',
+  ]) {
+    const parsed = parseSudoers(cmdKeep + tail);
+    assert.ok(parsed.effectiveEnvKeep.includes("OUTPUT_CHARSET"), tail);
+    assert.equal(parsed.envOps[0].commandScoped, true, tail);
+    assert.equal(parsed.envOps[1].commandScoped, false, tail);
+    assert.equal(parsed.issues.length, 0, tail);
+  }
+  // Entries of a command-scoped "=" are second-pass entries too,
+  // and env_check behaves the same as env_keep.
+  const cmdSet = parseSudoers(
+    'Defaults!/usr/bin/su env_keep = "OUTPUT_CHARSET"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+  );
+  assert.deepEqual(cmdSet.effectiveEnvKeep, ["OUTPUT_CHARSET"]);
+  const cmdCheck = parseSudoers(
+    'Defaults!/usr/bin/su env_check += "OUTPUT_CHARSET"\n' +
+      'Defaults env_check -= "OUTPUT_CHARSET"\n',
+  );
+  assert.deepEqual(cmdCheck.envCheck, ["OUTPUT_CHARSET"]);
+  // The same entry kept generically and for a command is still
+  // kept for the command after the generic copy is removed, in
+  // either file order.
+  for (const text of [
+    'Defaults env_keep += "OUTPUT_CHARSET"\n' + cmdKeep +
+      'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+    cmdKeep + 'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+      'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+  ]) {
+    assert.deepEqual(parseSudoers(text).effectiveEnvKeep, ["OUTPUT_CHARSET"], text);
+  }
+  // Counter-cases: user, host and runas keeps are first-pass, so
+  // an unscoped removal or replacement after them clears, exactly
+  // as sudo applies them in file order.
+  for (const scope of [":alice", "@myhost", ">root"]) {
+    for (const tail of [
+      'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      'Defaults env_keep = ""\n',
+    ]) {
+      const parsed = parseSudoers(
+        `Defaults${scope} env_keep += "OUTPUT_CHARSET"\n` + tail,
+      );
+      assert.deepEqual(parsed.effectiveEnvKeep, [], `${scope} ${tail}`);
+      assert.equal(parsed.envOps[0].commandScoped, false, scope);
+    }
+  }
 });
 
 test("sudoers: include position and value-pattern entry identity", () => {

@@ -19,8 +19,15 @@
   name-only evidence are explicit findings; a policy allowlist can
   no longer suppress a critical EXPOSED finding; a scoped sudoers
   env_keep/env_check removal or replacement no longer clears
-  entries kept for other scopes (only an unscoped removal or
-  replacement does), include directives apply at the position
+  entries kept for other scopes (an unscoped removal or
+  replacement clears generic entries, but not command-scoped
+  ones: sudo applies generic, host, user and runas Defaults in
+  file order first and command Defaults in a second pass, per
+  sudoers(5), so a variable kept by a Defaults!/path line in
+  env_keep or env_check survives an unscoped removal or
+  replacement wherever it appears, while a user, host or runas
+  keep followed by an unscoped removal clears in file order),
+  include directives apply at the position
   where they appear, a value-pattern entry is distinct from the
   plain name when entries are removed, and any !env_reset
   occurrence is flagged even when env_reset is re-enabled later in

@@ -586,6 +586,25 @@ function inventorySudoers(root: string, inv: Inventory): void {
   interface HeldEntry {
     name: string;
     origin: string;
+    // True when the entry was added by a command-scoped Defaults
+    // line (Defaults!/usr/bin/su) in a file sudo reads. sudo
+    // applies generic, host, user and runas Defaults in file
+    // order first, then command Defaults in a second pass once
+    // the command is known (sudoers(5)), so such an entry
+    // survives an unscoped removal or replacement wherever it
+    // appears in the file order: the unscoped operation ran in
+    // the first pass, before the command entry was added. The
+    // mark is sticky, so the same entry also kept generically is
+    // still kept for the command after the generic copy is
+    // removed. User, host and runas scopes get no mark, because
+    // sudo applies them in the first pass in file order, so an
+    // unscoped removal after them really does remove their
+    // entries. An entry added only in a file sudo never opens
+    // (conservativeDepth above zero) gets no mark either: sudo
+    // never applies it in any pass, so a later removal in a file
+    // sudo does read clears it, the same way it clears a plain
+    // keep from such a file.
+    commandScoped: boolean;
   }
   const keepHeld = new Map<string, HeldEntry>();
   const checkHeld = new Map<string, HeldEntry>();
@@ -625,19 +644,42 @@ function inventorySudoers(root: string, inv: Inventory): void {
       // A scoped removal (Defaults:alice env_keep -= ...) only
       // tightens that one user/host/command/runas scope in sudo;
       // the variable stays kept for everyone else, so it removes
-      // nothing from the audited list. Only an unscoped removal
-      // removes entries, and only entries of the same identity.
+      // nothing from the audited list. An unscoped removal removes
+      // entries of the same identity, except command-scoped ones:
+      // sudo adds those in the second pass, after every generic
+      // removal has already run, whatever the file order.
       if (scoped) return;
-      for (const entry of op.entries) held.delete(entry.identity);
+      for (const entry of op.entries) {
+        if (!held.get(entry.identity)?.commandScoped) {
+          held.delete(entry.identity);
+        }
+      }
       return;
     }
     // A scoped replacement likewise only replaces the list for its
     // scope: its entries count as kept, but entries kept for other
-    // scopes stay. Only an unscoped "=" replaces the whole list.
-    if (op.op === "=" && !scoped) held.clear();
+    // scopes stay. An unscoped "=" replaces the generic list, but
+    // command-scoped entries survive it for the same second-pass
+    // reason: the replacement ran in the first pass.
+    if (op.op === "=" && !scoped) {
+      for (const [identity, entry] of [...held]) {
+        if (!entry.commandScoped) held.delete(identity);
+      }
+    }
+    const commandScoped = op.commandScoped && conservativeDepth === 0;
     for (const entry of op.entries) {
-      if (!held.has(entry.identity)) {
-        held.set(entry.identity, { name: entry.name, origin: candidate });
+      const existing = held.get(entry.identity);
+      if (!existing) {
+        held.set(entry.identity, {
+          name: entry.name,
+          origin: candidate,
+          commandScoped,
+        });
+      } else if (commandScoped && !existing.commandScoped) {
+        // The command line is why this entry now survives generic
+        // removals, so attribute it to that file.
+        existing.commandScoped = true;
+        existing.origin = candidate;
       }
     }
   };

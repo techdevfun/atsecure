@@ -337,6 +337,15 @@ export interface SudoersEnvOp {
   // replacement only changes the list for that scope in sudo, so it
   // must never clear entries kept for everyone else.
   scoped: boolean;
+  // True only for a command-scoped line (Defaults!/usr/bin/su).
+  // sudo applies generic, host, user and runas Defaults in file
+  // order first, then command Defaults in a second pass once the
+  // command is known (sudoers(5)), so an entry added by a command
+  // Defaults line survives an unscoped removal or replacement
+  // wherever that removal appears in the file. The other scopes
+  // have no second pass: a user/host/runas keep followed by an
+  // unscoped removal is removed, in file order.
+  commandScoped: boolean;
 }
 
 // Environment list operations and include directives in the order
@@ -436,23 +445,59 @@ function splitVarList(
 // still verdicts REVIEW, never a silent CLEAR. Removal matches
 // entry identity, so a value-pattern entry and the plain name are
 // removed only by an entry of the same shape.
+//
+// Command scope is the second trap, in the opposite direction.
+// sudo parses Defaults in two passes: generic, host, user and
+// runas Defaults first, in file order, then command Defaults
+// (Defaults!/path), which are applied later, once the command is
+// known (sudoers(5)). So an entry added by a command Defaults
+// line, by "+=" or as an entry of "=", is still kept for that
+// command even when an unscoped "-=" or "=" later in the file
+// removes or replaces the generic list: the generic operation ran
+// in the first pass, before the command entry was added. Such an
+// entry is marked commandScoped and an unscoped removal or
+// replacement only clears entries without that mark. The mark is
+// sticky: the same entry also kept generically is still kept for
+// the command after the generic copy is removed. User, host and
+// runas scopes get no mark, because sudo applies them in the
+// first pass in file order, so an unscoped removal after them
+// really does remove their entries.
+interface HeldListEntry extends SudoersEnvEntry {
+  commandScoped: boolean;
+}
+
 function applyListOp(
-  list: SudoersEnvEntry[],
+  list: HeldListEntry[],
   op: "+" | "-" | "=",
   entries: SudoersEnvEntry[],
   scoped: boolean,
+  commandScoped: boolean,
 ): void {
   if (op === "-") {
     if (scoped) return;
     for (const entry of entries) {
-      const at = list.findIndex((held) => held.identity === entry.identity);
+      const at = list.findIndex(
+        (held) => held.identity === entry.identity && !held.commandScoped,
+      );
       if (at >= 0) list.splice(at, 1);
     }
     return;
   }
-  if (op === "=" && !scoped) list.length = 0;
+  if (op === "=" && !scoped) {
+    // An unscoped replacement replaces the generic list only;
+    // command-scoped entries are added by sudo in the second
+    // pass, after this replacement has run.
+    for (let at = list.length - 1; at >= 0; at--) {
+      if (!(list[at] as HeldListEntry).commandScoped) list.splice(at, 1);
+    }
+  }
   for (const entry of entries) {
-    if (!list.some((held) => held.identity === entry.identity)) list.push(entry);
+    const held = list.find((candidate) => candidate.identity === entry.identity);
+    if (held) {
+      if (commandScoped) held.commandScoped = true;
+    } else {
+      list.push({ ...entry, commandScoped });
+    }
   }
 }
 
@@ -480,7 +525,7 @@ export function parseSudoers(text: string): SudoersDefaults {
   };
   // Entry-identity lists behind the display-name lists above; the
   // names are filled in from these at the end of the parse.
-  const lists: Record<string, SudoersEnvEntry[]> = {
+  const lists: Record<string, HeldListEntry[]> = {
     env_keep: [],
     env_delete: [],
     env_check: [],
@@ -533,16 +578,20 @@ export function parseSudoers(text: string): SudoersDefaults {
     // user/host/command/runas, so additions are audited like plain
     // ones; a scoped removal or replacement, though, only tightens
     // that one scope and must not clear the list for everyone else
-    // (see applyListOp).
+    // (see applyListOp). A command-scoped addition is also marked,
+    // because sudo applies command Defaults in a second pass after
+    // the generic list, so a later unscoped removal or replacement
+    // in the file cannot clear it either.
     const afterDefaults = line.replace(/^Defaults\b/, "");
     let rest: string;
     // The scope marker is attached directly to Defaults
     // (Defaults:root, Defaults!/usr/bin/su). A separated marker is a
     // parameter flag instead: Defaults !env_reset.
-    const scopeMatch = afterDefaults.match(/^[:@!>]\s*(.*)$/);
+    const scopeMatch = afterDefaults.match(/^([:@!>])\s*(.*)$/);
     const scoped = scopeMatch !== null;
+    const commandScoped = scopeMatch?.[1] === "!";
     if (scopeMatch) {
-      const remainder = scopeMatch[1] as string;
+      const remainder = scopeMatch[2] as string;
       const paramAt = remainder.search(PARAM_START);
       rest = paramAt >= 0 ? remainder.slice(paramAt).trim() : "";
       if (!rest && /\benv_(keep|delete|check|reset)\b/.test(remainder)) {
@@ -602,13 +651,14 @@ export function parseSudoers(text: string): SudoersDefaults {
         const name = match[1] as string;
         const op = (match[2] as "+" | "-" | undefined) ?? "=";
         const entries = splitVarList(match[3] as string, lineNo, out.issues);
-        applyListOp(lists[name] as SudoersEnvEntry[], op, entries, scoped);
+        applyListOp(lists[name] as HeldListEntry[], op, entries, scoped, commandScoped);
         const envOp: SudoersEnvOp = {
           kind: kinds[name] as SudoersEnvOp["kind"],
           op,
           vars: entries.map((entry) => entry.name),
           entries,
           scoped,
+          commandScoped,
         };
         out.envOps.push(envOp);
         out.events.push({ type: "op", op: envOp });
@@ -638,9 +688,9 @@ export function parseSudoers(text: string): SudoersDefaults {
   const namesOf = (entries: SudoersEnvEntry[]): string[] => [
     ...new Set(entries.map((entry) => entry.name)),
   ];
-  out.envKeep = namesOf(lists.env_keep as SudoersEnvEntry[]);
-  out.envDelete = namesOf(lists.env_delete as SudoersEnvEntry[]);
-  out.envCheck = namesOf(lists.env_check as SudoersEnvEntry[]);
+  out.envKeep = namesOf(lists.env_keep as HeldListEntry[]);
+  out.envDelete = namesOf(lists.env_delete as HeldListEntry[]);
+  out.envCheck = namesOf(lists.env_check as HeldListEntry[]);
   // Effective env_keep is the env_keep list itself. env_delete is
   // not subtracted: with env_reset on (the default) it does not
   // cancel env_keep or env_check, whatever the order or scope of

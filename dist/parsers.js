@@ -310,34 +310,35 @@ function splitVarList(value, lineNo, issues) {
     }
     return entries;
 }
-// Apply one list operation to the audited list. Scope is the trap:
-// sudo applies a scoped Defaults line only to its user, host,
-// command or runas list, so a scoped "-=" or "=" tightens that one
-// scope and leaves the variable kept for everyone else. The audit
-// therefore only lets an unscoped "-=" remove entries and an
-// unscoped "=" replace the list; a scoped "=" still records its
-// entries as kept (for that scope), and a scoped "-=" removes
-// nothing from the audited list. That is conservative: a scoped
-// removal that happens to cover the only scope keeping a variable
-// still verdicts REVIEW, never a silent CLEAR. Removal matches
-// entry identity, so a value-pattern entry and the plain name are
-// removed only by an entry of the same shape.
-function applyListOp(list, op, entries, scoped) {
+function applyListOp(list, op, entries, scoped, commandScoped) {
     if (op === "-") {
         if (scoped)
             return;
         for (const entry of entries) {
-            const at = list.findIndex((held) => held.identity === entry.identity);
+            const at = list.findIndex((held) => held.identity === entry.identity && !held.commandScoped);
             if (at >= 0)
                 list.splice(at, 1);
         }
         return;
     }
-    if (op === "=" && !scoped)
-        list.length = 0;
+    if (op === "=" && !scoped) {
+        // An unscoped replacement replaces the generic list only;
+        // command-scoped entries are added by sudo in the second
+        // pass, after this replacement has run.
+        for (let at = list.length - 1; at >= 0; at--) {
+            if (!list[at].commandScoped)
+                list.splice(at, 1);
+        }
+    }
     for (const entry of entries) {
-        if (!list.some((held) => held.identity === entry.identity))
-            list.push(entry);
+        const held = list.find((candidate) => candidate.identity === entry.identity);
+        if (held) {
+            if (commandScoped)
+                held.commandScoped = true;
+        }
+        else {
+            list.push({ ...entry, commandScoped });
+        }
     }
 }
 // A Defaults parameter list starts at the first environment parameter
@@ -418,16 +419,20 @@ export function parseSudoers(text) {
         // user/host/command/runas, so additions are audited like plain
         // ones; a scoped removal or replacement, though, only tightens
         // that one scope and must not clear the list for everyone else
-        // (see applyListOp).
+        // (see applyListOp). A command-scoped addition is also marked,
+        // because sudo applies command Defaults in a second pass after
+        // the generic list, so a later unscoped removal or replacement
+        // in the file cannot clear it either.
         const afterDefaults = line.replace(/^Defaults\b/, "");
         let rest;
         // The scope marker is attached directly to Defaults
         // (Defaults:root, Defaults!/usr/bin/su). A separated marker is a
         // parameter flag instead: Defaults !env_reset.
-        const scopeMatch = afterDefaults.match(/^[:@!>]\s*(.*)$/);
+        const scopeMatch = afterDefaults.match(/^([:@!>])\s*(.*)$/);
         const scoped = scopeMatch !== null;
+        const commandScoped = scopeMatch?.[1] === "!";
         if (scopeMatch) {
-            const remainder = scopeMatch[1];
+            const remainder = scopeMatch[2];
             const paramAt = remainder.search(PARAM_START);
             rest = paramAt >= 0 ? remainder.slice(paramAt).trim() : "";
             if (!rest && /\benv_(keep|delete|check|reset)\b/.test(remainder)) {
@@ -493,13 +498,14 @@ export function parseSudoers(text) {
                 const name = match[1];
                 const op = match[2] ?? "=";
                 const entries = splitVarList(match[3], lineNo, out.issues);
-                applyListOp(lists[name], op, entries, scoped);
+                applyListOp(lists[name], op, entries, scoped, commandScoped);
                 const envOp = {
                     kind: kinds[name],
                     op,
                     vars: entries.map((entry) => entry.name),
                     entries,
                     scoped,
+                    commandScoped,
                 };
                 out.envOps.push(envOp);
                 out.events.push({ type: "op", op: envOp });

@@ -593,6 +593,170 @@ test("check: @includedir name rule, removals in skipped files never clear", (t) 
   }
 });
 
+test("check: command Defaults second pass, unscoped removal never clears", (t) => {
+  // Council round 5 HIGH: sudo applies generic, host, user and
+  // runas Defaults in file order first, then command Defaults
+  // (Defaults!/usr/bin/su) in a second pass once the command is
+  // known (sudoers(5)). A command-scoped env_keep/env_check entry
+  // therefore survives an unscoped "-=" or "=" wherever it appears
+  // in the file or include order. Every case below is REVIEW
+  // exit 1, never a silent CLEAR.
+  const cmdKeep = 'Defaults!/usr/bin/su env_keep += "OUTPUT_CHARSET"\n';
+  const reviewCases = [
+    // The council probes: unscoped removal, empty replacement,
+    // env_check, and a second dangerous variable kept only for
+    // the command while both are removed generically.
+    { files: { "etc/sudoers": cmdKeep + 'Defaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": cmdKeep + 'Defaults env_keep = ""\n' } },
+    { files: { "etc/sudoers": cmdKeep + 'Defaults env_keep = "FOO"\n' } },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults!/usr/bin/su env_check += "OUTPUT_CHARSET"\n' +
+          'Defaults env_check -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults!/usr/bin/su env_check += "OUTPUT_CHARSET"\n' +
+          'Defaults env_check = ""\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+          'Defaults!/usr/bin/su env_keep += "LD_PRELOAD"\n' +
+          'Defaults env_keep -= "OUTPUT_CHARSET LD_PRELOAD"\n',
+      },
+      variable: "LD_PRELOAD",
+    },
+    // Entries of a command-scoped "=" are second-pass entries too.
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults!/usr/bin/su env_keep = "OUTPUT_CHARSET"\n' +
+          'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    // The same entry kept generically and for a command, in
+    // either order, survives the generic removal.
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_keep += "OUTPUT_CHARSET"\n' + cmdKeep +
+          'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers":
+          cmdKeep + 'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+          'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    // Command keep in an includedir file with a valid name, the
+    // unscoped removal in the main file after the directive, or
+    // in a lexically later includedir file.
+    {
+      files: {
+        "etc/sudoers":
+          "@includedir /etc/sudoers.d\n" +
+          'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+        "etc/sudoers.d/a_keep": cmdKeep,
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/a_keep": cmdKeep,
+        "etc/sudoers.d/b_remove": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    // Command keep reached through an explicit @include, removal
+    // in the main file after the directive.
+    {
+      files: {
+        "etc/sudoers":
+          "@include /etc/sudoers.local\n" +
+          'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+        "etc/sudoers.local": cmdKeep,
+      },
+    },
+    // Removal before the command keep, and a command keep whose
+    // only removal sits in a file sudo skips by name.
+    {
+      files: {
+        "etc/sudoers": 'Defaults env_keep -= "OUTPUT_CHARSET"\n' + cmdKeep,
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": cmdKeep + "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz.bak": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+  ];
+  for (const fixture of reviewCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 1, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: REVIEW/, JSON.stringify(fixture));
+    assert.match(
+      stdout,
+      new RegExp(`SUDO_ENV_KEEP_DANGEROUS .* ${fixture.variable ?? "OUTPUT_CHARSET"}`),
+      JSON.stringify(fixture),
+    );
+  }
+
+  // Counter-cases stay CLEAR: user, host and runas keeps are
+  // first-pass in sudo, applied in file order, so an unscoped
+  // removal or replacement after them really clears; a generic
+  // keep removed unscoped clears; a valid includedir name and an
+  // explicitly @include-d dotted file remove normally; and a
+  // command keep in a file sudo skips by name was never applied
+  // by sudo in any pass, so a later removal in a file sudo does
+  // read clears it like any keep from such a file. No false
+  // REVIEW either.
+  const clearCases = [
+    { files: { "etc/sudoers": 'Defaults:alice env_keep += "OUTPUT_CHARSET"\nDefaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": 'Defaults@myhost env_keep += "OUTPUT_CHARSET"\nDefaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": 'Defaults>root env_keep += "OUTPUT_CHARSET"\nDefaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    { files: { "etc/sudoers": 'Defaults:alice env_keep += "OUTPUT_CHARSET"\nDefaults env_keep = ""\n' } },
+    { files: { "etc/sudoers": 'Defaults env_keep += "OUTPUT_CHARSET"\nDefaults env_keep -= "OUTPUT_CHARSET"\n' } },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+          "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/zz_remove": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers":
+          'Defaults env_keep += "OUTPUT_CHARSET"\n' +
+          "@include /etc/sudoers.local\n",
+        "etc/sudoers.local": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+    {
+      files: {
+        "etc/sudoers": "@includedir /etc/sudoers.d\n",
+        "etc/sudoers.d/a.bak": cmdKeep,
+        "etc/sudoers.d/z_remove": 'Defaults env_keep -= "OUTPUT_CHARSET"\n',
+      },
+    },
+  ];
+  for (const fixture of clearCases) {
+    const { root, owners } = makeTree(t, { changelog: CHANGELOG_CVE, ...fixture });
+    const { status, stdout } = run(["check", "--root", root, "--owners", owners]);
+    assert.equal(status, 0, JSON.stringify(fixture));
+    assert.match(stdout, /verdict: CLEAR/, JSON.stringify(fixture));
+  }
+});
+
 test("check: dpkg/library glibc version conflict is REVIEW, not silent CLEAR", (t) => {
   const { root, owners } = makeTree(t, {
     changelog: CHANGELOG_CVE,
