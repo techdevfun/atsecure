@@ -1,0 +1,68 @@
+name: "atsecure"
+description: "Prove the glibc CVE-2026-136270 patch landed on a rootfs tree and audit setuid plus environment inheritance. Fails on EXPOSED, and on REVIEW unless fail-on says otherwise."
+author: "TECHDEV"
+branding:
+  icon: "shield"
+  color: "red"
+inputs:
+  root:
+    description: "Root filesystem tree to check, relative to the workspace (or absolute)"
+    required: false
+    default: "."
+  fail-on:
+    description: "Lowest verdict that fails the step: review (default), exposed, or never"
+    required: false
+    default: "review"
+outputs:
+  verdict:
+    description: "Overall verdict: EXPOSED, REVIEW or CLEAR"
+    value: ${{ steps.check.outputs.verdict }}
+  findings:
+    description: "Number of findings behind the verdict"
+    value: ${{ steps.check.outputs.findings }}
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+    - name: Build atsecure from the action checkout if needed
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [ ! -f dist/cli.js ]; then
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+          fi
+          npm run build
+        fi
+    - name: Check patch evidence and privileged surface
+      id: check
+      shell: bash
+      env:
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        case "$INPUT_ROOT" in
+          /*) root="$INPUT_ROOT" ;;
+          *) root="$GITHUB_WORKSPACE/$INPUT_ROOT" ;;
+        esac
+        set +e
+        node "$GITHUB_ACTION_PATH/dist/cli.js" check --root "$root" --json > "$RUNNER_TEMP/atsecure-receipt.json"
+        code=$?
+        set -e
+        read -r verdict findings <<EOF2
+        $(node -e 'const fs=require("fs");try{const r=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log(r.verdict,r.counts.findings)}catch{console.log("ERROR 0")}' "$RUNNER_TEMP/atsecure-receipt.json")
+        EOF2
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        echo "findings=$findings" >> "$GITHUB_OUTPUT"
+        node "$GITHUB_ACTION_PATH/dist/cli.js" check --root "$root" || true
+        echo "atsecure verdict: $verdict ($findings findings)" >> "$GITHUB_STEP_SUMMARY"
+        case "$INPUT_FAIL_ON" in
+          never) exit 0 ;;
+          exposed) if [ "$code" -ge 2 ]; then exit "$code"; else exit 0; fi ;;
+          *) exit "$code" ;;
+        esac

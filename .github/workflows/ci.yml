@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - run: npm run preflight
+      - name: Replay smoke (EXPOSED, patched CLEAR, env_keep REVIEW, musl CLEAR)
+        run: node dist/cli.js replay
+      - name: Example tree smoke (patched example is CLEAR)
+        run: |
+          node dist/cli.js inventory --root examples/patched
+          node dist/cli.js check --root examples/patched --out "$RUNNER_TEMP/atsecure-receipt.json"
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Action on the patched example tree (expect CLEAR)
+        id: patched
+        uses: ./
+        with:
+          root: examples/patched
+      - name: Assert CLEAR output
+        run: test "${{ steps.patched.outputs.verdict }}" = "CLEAR"
+      - name: Action on the env-keep example tree (expect REVIEW)
+        id: envkeep
+        continue-on-error: true
+        uses: ./
+        with:
+          root: examples/env-keep
+      - name: Assert REVIEW output and failing step
+        run: |
+          test "${{ steps.envkeep.outcome }}" = "failure"
+          test "${{ steps.envkeep.outputs.verdict }}" = "REVIEW"

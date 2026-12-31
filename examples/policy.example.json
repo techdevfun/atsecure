@@ -1,0 +1,11 @@
+{
+  "allowlist": [
+    {
+      "code": "SUDO_ENV_KEEP_DANGEROUS",
+      "path": "etc/sudoers.d/example",
+      "owner": "platform-team",
+      "rationale": "Replace with the real reason, or delete the entry.",
+      "expiry": "2027-01-31"
+    }
+  ]
+}

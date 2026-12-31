@@ -1,0 +1,49 @@
+$ atsecure replay
+atsecure replay (synthetic rootfs trees, generated and removed locally)
+
+case: vulnerable tree (glibc 2.36, no patch evidence)
+verdict: EXPOSED (exit 2)
+  [critical] GLIBC_EXPOSED_CVE_2026_136270: All preconditions are present: affected glibc without patch evidence, a root-owned setuid binary, and locale/translation data.
+    evidence: glibc 2.36 in affected range 2.2-2.44
+    evidence: dpkg package libc6 version 2.36-9+deb12u7 (var/lib/dpkg/status)
+    evidence: no CVE-2026-136270 / GLIBC-SA-2026-0033 mention in searched changelogs: usr/share/doc/libc6/changelog.Debian
+    evidence: root-owned setuid binaries: usr/bin/su
+    evidence: locale archive present (usr/lib/locale/locale-archive)
+
+case: patched tree (changelog carries the CVE fix)
+verdict: CLEAR (exit 0)
+  [info] GLIBC_PATCH_EVIDENCE_FOUND: glibc 2.36 is in the affected range 2.2-2.44, and package changelog evidence for the CVE-2026-136270 fix was found.
+    evidence: dpkg package libc6 version 2.36-9+deb12u7 (var/lib/dpkg/status)
+    evidence: usr/share/doc/libc6/changelog.Debian mentions CVE-2026-136270, GLIBC-SA-2026-0033
+
+case: patched tree, sudo keeps dangerous variables
+verdict: REVIEW (exit 1)
+  [info] GLIBC_PATCH_EVIDENCE_FOUND: glibc 2.36 is in the affected range 2.2-2.44, and package changelog evidence for the CVE-2026-136270 fix was found.
+    evidence: dpkg package libc6 version 2.36-9+deb12u7 (var/lib/dpkg/status)
+    evidence: usr/share/doc/libc6/changelog.Debian mentions CVE-2026-136270, GLIBC-SA-2026-0033
+  [review] SUDO_ENV_KEEP_DANGEROUS: sudoers configuration keeps or sets OUTPUT_CHARSET, a dangerous variable for privileged programs (Chooses the output charset for translated messages inside privileged programs; the CVE-2026-136270 variable.)
+    evidence: env_keep: OUTPUT_CHARSET, LD_PRELOAD
+    evidence: registry: gettext translation, sanitized: not-stripped-in-affected-glibc
+  [review] SUDO_ENV_KEEP_DANGEROUS: sudoers configuration keeps or sets LD_PRELOAD, a dangerous variable for privileged programs (Loads attacker-chosen shared libraries into the process.)
+    evidence: env_keep: OUTPUT_CHARSET, LD_PRELOAD
+    evidence: registry: dynamic loader, sanitized: stripped-in-at-secure
+
+case: musl tree (not glibc)
+verdict: CLEAR (exit 0)
+  [info] NOT_GLIBC: musl libc detected; CVE-2026-136270 is a glibc issue and does not apply.
+    evidence: apk package musl present (lib/apk/db/installed)
+    evidence: musl library lib/ld-musl-x86_64.so.1
+
+$ atsecure check --root examples/env-keep
+verdict: REVIEW (exit 1)
+libc: glibc 2.36; patch evidence: found; setuid/setgid: 0; locale: present
+[info] GLIBC_PATCH_EVIDENCE_FOUND: glibc 2.36 is in the affected range 2.2-2.44, and package changelog evidence for the CVE-2026-136270 fix was found.
+  evidence: dpkg package libc6 version 2.36-9+deb12u8 (var/lib/dpkg/status)
+  evidence: usr/share/doc/libc6/changelog.Debian mentions CVE-2026-136270, GLIBC-SA-2026-0033
+[review] SUDO_ENV_KEEP_DANGEROUS etc/sudoers.d/keep OUTPUT_CHARSET: sudoers configuration keeps or sets OUTPUT_CHARSET, a dangerous variable for privileged programs (Chooses the output charset for translated messages inside privileged programs; the CVE-2026-136270 variable.)
+  evidence: env_keep: OUTPUT_CHARSET, LD_PRELOAD
+  evidence: registry: gettext translation, sanitized: not-stripped-in-affected-glibc
+[review] SUDO_ENV_KEEP_DANGEROUS etc/sudoers.d/keep LD_PRELOAD: sudoers configuration keeps or sets LD_PRELOAD, a dangerous variable for privileged programs (Loads attacker-chosen shared libraries into the process.)
+  evidence: env_keep: OUTPUT_CHARSET, LD_PRELOAD
+  evidence: registry: dynamic loader, sanitized: stripped-in-at-secure
+exit code: 1

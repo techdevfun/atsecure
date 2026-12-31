@@ -1,0 +1,5 @@
+glibc (2.36-9+deb12u8) bookworm-security; urgency=high
+
+  * Fix CVE-2026-136270 (GLIBC-SA-2026-0033): sanitize OUTPUT_CHARSET
+    for AT_SECURE programs.
+

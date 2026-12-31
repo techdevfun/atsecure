@@ -1,0 +1,48 @@
+{
+  "name": "atsecure",
+  "version": "0.1.0",
+  "description": "Prove the glibc CVE-2026-136270 patch actually landed on a machine or image, and audit the privileged surface that makes it reachable: setuid binaries and environment inheritance through sudo, systemd and cron. Offline, zero runtime dependencies, CLI, MCP server and GitHub Action.",
+  "type": "module",
+  "bin": {
+    "atsecure": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "examples",
+    "demo",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "preflight": "node scripts/preflight.js",
+    "test": "npm run build && node --test test/unit.test.js test/e2e.test.js test/live.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "glibc",
+    "cve-2026-136270",
+    "setuid",
+    "at-secure",
+    "patch-evidence",
+    "security",
+    "ci",
+    "mcp",
+    "github-action",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "TECHDEV",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/techdevfun/atsecure.git"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.3"
+  }
+}

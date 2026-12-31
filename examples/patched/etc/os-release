@@ -1,0 +1,5 @@
+# Synthetic example data, format-faithful. Not recorded from a real distro.
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+ID=debian

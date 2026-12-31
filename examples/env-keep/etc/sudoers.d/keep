@@ -1,0 +1,2 @@
+# Synthetic example: sudo deliberately keeps two dangerous variables.
+Defaults env_keep += "OUTPUT_CHARSET LD_PRELOAD"
